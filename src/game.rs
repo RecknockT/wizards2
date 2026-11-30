@@ -22,13 +22,13 @@ impl Spell {
     fn range(self) -> i32 {
         match self {
             Self::Fireball => 4,
-            Self::Freeze => 2,
+            Self::Freeze => 3,
         }
     }
 
     fn roll(self, rng: &mut impl Rng) -> (&'static str, i32) {
         let (name, chance, damage) = match self {
-            Self::Fireball => ("fireball", 0.4, 8..=11),
+            Self::Fireball => ("fireball", 0.5, 8..=11),
             Self::Freeze => ("freeze", 0.6, 5..=7),
         };
         (name, if rng.gen_bool(chance) { rng.gen_range(damage) } else { 0 })
@@ -120,7 +120,7 @@ impl Map {
     }
 
     pub fn generate(rng: &mut impl Rng) -> Self {
-        Self::arena(rng.gen_range(0..2))
+        Self::arena(rng.gen_range(0..4))
     }
 
     fn arena(index: usize) -> Self {
@@ -148,6 +148,32 @@ impl Map {
                 "#gggwgwggg#",
                 "#gpgwgwgpg#",
                 "#gppgtgppg#",
+                "#ggggggggg#",
+                "###########",
+            ]),
+            ("River Crossing", [
+                "###########",
+                "#ggggwgggg#",
+                "#ggtgpgtgg#",
+                "#gggtwgggg#",
+                "#gtggwggtg#",
+                "#ggggpgggg#",
+                "#ggggwgggg#",
+                "#tgggwggwt#",
+                "#ggtgpgtgg#",
+                "#ggggwgggg#",
+                "###########",
+            ]),
+            ("Twin Citadels", [
+                "###########",
+                "#ggggggggg#",
+                "#gg#ggg#gg#",
+                "#gg#ggg#gg#",
+                "#ggpgggpgg#",
+                "#gg#ggg#gg#",
+                "#ggpgggpgg#",
+                "#gg#ggg#gg#",
+                "#gg#ggg#gg#",
                 "#ggggggggg#",
                 "###########",
             ]),
@@ -616,7 +642,7 @@ mod tests {
                 assert!(g.map.walkable(w.x, w.y), "spawn ({}, {}) not walkable", w.x, w.y);
             }
             assert!(!g.map.walkable(0, 0));
-            assert!(g.map.walkable(3, 3));
+            assert!(g.map.walkable(5, 5));
         }
     }
 
@@ -707,10 +733,15 @@ mod tests {
 
     #[test]
     fn compact_arenas_connect_all_spawns() {
-        for index in 0..2 {
+        for index in 0..4 {
             let map = Map::arena(index);
             for (x, y) in SPAWNS {
-                assert!(map.reachable(x, y, 20, &|_, _| false).contains_key(&(5, 5)));
+                let reachable = map.reachable(x, y, 20, &|_, _| false);
+                for (other_x, other_y) in SPAWNS {
+                    if (other_x, other_y) != (x, y) {
+                        assert!(reachable.contains_key(&(other_x, other_y)), "arena {index}: spawn ({x}, {y}) cannot reach ({other_x}, {other_y})");
+                    }
+                }
             }
         }
     }

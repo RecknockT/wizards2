@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 6;
+const VERSION: u64 = 7;
 const BUNDLE: &str = include_str!("index.html");
 const TURN_LIMIT: Duration = Duration::from_secs(60);
 
