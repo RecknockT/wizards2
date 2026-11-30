@@ -1,31 +1,31 @@
-# Wizards 2 para Discordia
+# Wizards 2 for Discordia
 
-Arena isométrica por turnos para 2 a 4 jugadores. Incluye dos mapas de 11×11, movimiento animado, Fireball, Freeze y un escudo que bloquea el próximo hechizo que acierte.
+A turn-based isometric arena for 2 to 4 players. It features two 11×11 maps, animated movement, Fireball, Freeze, and a shield that blocks the next spell that hits.
 
-## Ejecutar el bot
+## Run the bot
 
-Se necesita un servidor de Discordia con soporte para actividades de terceros, Git y Rust 1.100 o posterior. Compilá y arrancá el bot desde este repositorio:
+You need Git, Rust 1.100 or later, and a Discordia server that supports third-party activities. Build and start the bot from this repository.
 
 ~~~sh
 cargo build --release --locked
 cargo run --release --locked -- ws://127.0.0.1:9000
 ~~~
 
-Usá esa dirección si el bot y el servidor corren en la misma máquina. Si el bot corre en otra máquina, pasale la dirección completa de invitación QUIC (quic://…) del servidor como argumento. También podés configurar la dirección con SERVER_URL.
+Use this address when the bot and server run on the same machine. If the bot runs on a different machine, pass the server's full QUIC invite address (`quic://…`) as the argument. You can also set the address with `SERVER_URL`.
 
-En el primer arranque el bot crea wizards2.key y muestra su clave pública de instalación. Conservá ese archivo entre reinicios y actualizaciones para mantener la identidad de la app. Podés elegir otra ruta con WIZARDS2_KEY_FILE. El archivo de clave privada no se comparte.
+On its first run, the bot creates `wizards2.key` and prints the public key used to install the app. Keep this file across restarts and updates to preserve the app's identity. Set `WIZARDS2_KEY_FILE` to use a different path. Keep the private key file private.
 
-## Instalar en la comunidad
+## Install in a community
 
-1. Mantené el bot conectado y esperá el mensaje connected to ….
-2. Como administrador de la comunidad, abrí **Integraciones → Instalar una app**.
-3. Pegá la clave pública que imprime el bot, buscá **Wizards 2** e instalala.
-4. Abrí **Actividades**, iniciá **Wizards 2** y pedile a otro jugador que se una a la misma partida.
+1. Keep the bot running and wait for the `connected to …` message.
+2. As a community administrator, open **Integrations → Install an app**.
+3. Paste the public key printed by the bot, find **Wizards 2**, and install it.
+4. Open **Activities**, start **Wizards 2**, and have another player join the same game.
 
-El bot registra el manifiesto y entrega el HTML al servidor cuando se lo pide. El bot debe quedar en ejecución para arbitrar y sincronizar las partidas. Si lo reiniciás durante una partida, iniciá otra.
+The bot registers the app manifest and provides the HTML bundle when the server requests it. Keep the bot running to enforce the rules and synchronize games. If the bot restarts during a game, start a new game.
 
-## Desarrollo
+## Development
 
-Ejecutá cargo test --locked para verificar las reglas. Si modificás el HTML, incrementá VERSION en src/main.rs antes de desplegar para que Discordia reciba la nueva versión.
+Run `cargo test --locked` to verify the game rules. If you change the HTML, increment `VERSION` in `src/main.rs` before deploying so Discordia picks up the new version.
 
-Wizards 2 parte del ejemplo Wizards de [Discordia](https://github.com/ssotomayor/discordia). El SDK se obtiene de una revisión fija de ese repositorio.
+Wizards 2 is based on the Wizards example from [Discordia](https://github.com/ssotomayor/discordia). The project uses the SDK from a pinned revision of that repository.
