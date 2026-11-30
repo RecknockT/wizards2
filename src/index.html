@@ -1,0 +1,641 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Wizards 2</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column; gap: 8px; padding: 14px;
+    font: 14px/1.35 "Segoe UI", system-ui, sans-serif; color: #e9e2d4; overflow: hidden;
+    background: radial-gradient(ellipse at 50% 36%, #263337, #151b23 52%, #101219 84%);
+  }
+  #status {
+    align-self: center; padding: 7px 22px; border: 1px solid #81745d70; border-radius: 8px;
+    background: #171d25; color: #e5d9c4; font-size: 17px; font-weight: 650; text-align: center;
+  }
+  #status.mine { color: #ffe0a1; border-color: #a18354; background: #352a20; }
+  #canvas-wrap { flex: 1; min-height: 0; display: grid; place-items: center; container-type: size; }
+  #arena {
+    aspect-ratio: 1512 / 820; width: min(100%, 1512px, calc(100cqh * 1512 / 820));
+    height: auto; display: block; filter: drop-shadow(0 14px 16px #070a0caa);
+  }
+  #lobby, #controls { display: flex; justify-content: center; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #lobby:empty, #controls:empty, #hint:empty, #log:empty { display: none; }
+  #controls span { padding: 4px 12px; color: #e5d9c4; font-variant-numeric: tabular-nums; }
+  #hint { text-align: center; color: #c4c8cb; min-height: 18px; }
+  button {
+    font: inherit; font-weight: 600; padding: 7px 12px; border-radius: 6px;
+    border: 1px solid #4d545c; background: #242b35; color: #e9e2d4; cursor: pointer;
+  }
+  button:hover:not(:disabled), button:focus-visible { border-color: #ffe0a1; }
+  button:disabled { opacity: .52; cursor: default; }
+  button.primary { border-color: #b8955b; background: #3b3021; color: #ffe0a1; }
+  button.freeze { color: #aeeaff; }
+  button.fireball { color: #ffc597; }
+  button.shield { color: #ffe0a1; }
+  #log {
+    max-height: 96px; overflow: auto; margin: 0; padding: 6px 12px; list-style: none;
+    background: #101219a6; border-radius: 8px; border: 1px solid #ffffff1b;
+  }
+  #log li { padding: 2px 0; color: #a9b0b6; }
+  #log li:first-child { color: #f1e7d3; }
+</style>
+</head>
+<body>
+  <div id="status">Summoning the arena.</div>
+  <div id="canvas-wrap"><canvas id="arena" width="1512" height="820"></canvas></div>
+  <div id="lobby"></div>
+  <div id="controls"></div>
+  <div id="hint"></div>
+  <ol id="log"></ol>
+<script>
+  // Pixel art: H/B robe, b robe shade, * hat star, S skin, E eyes, W beard,
+  // w staff, o orb, d boots.
+  const SPRITE = [
+    '......H.......o.',
+    '.....HHH.....ooo',
+    '.....H*H......o.',
+    '....HHHHH.....w.',
+    '...HHHHHHH....w.',
+    '..HHHHHHHHH...w.',
+    '....SSSSS.....w.',
+    '....SESES.....w.',
+    '....SSSSS....Sw.',
+    '....WWWWW...BBw.',
+    '...BWWWWWBBBB.w.',
+    '..BBBWWWBBB...w.',
+    '..BBBBWBBBB...w.',
+    '..bBBBBBBBb...w.',
+    '..bBBBBBBBb...w.',
+    '.bbBBBBBBBbb..w.',
+    '.bbbbbbbbbbb..w.',
+    '..dd.....dd...w.',
+  ];
+  const ROBES = [
+    ['#c8413a', '#8f2924'],
+    ['#3a77d8', '#244e98'],
+    ['#36a466', '#22704a'],
+    ['#d98e2b', '#92612a'],
+  ];
+  const FIXED = { '*': '#ffe066', S: '#f1c27d', E: '#1a1424', W: '#eeeeee', w: '#8b5a2b', o: '#ffd54a', d: '#3b2a1a' };
+  const MAX_HP = 24;
+  const LOGICAL_W = 1512;
+  const LOGICAL_H = 820;
+  const HALF_W = 64, HALF_H = 32;
+  const ORIGIN = { x: LOGICAL_W / 2, y: 90 };
+
+
+  let info = null, state = null, waiting = false, seenSeq = -1, heardFromApp = false;
+  let floaters = [], casts = [];
+  let hover = null;
+  let selectedSpell = 'fireball';
+  const spells = {
+    fireball: { name: 'Fireball', range: 4, odds: '40% hit, 8–11 damage', color: '#ff8a3d' },
+    freeze: { name: 'Freeze', range: 2, odds: '60% hit, 5–7 damage', color: '#8fe5ff' },
+  };
+  const walking = new Map();
+  const STEP_MS = 150;
+  const SHIELD_COLOR = '#ffe69a';
+  const $ = (id) => document.getElementById(id);
+  const canvas = $('arena');
+  const ctx = canvas.getContext('2d');
+
+  const escape = (t) => { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; };
+  const nameOf = (k) => { const p = info && info.participants.find(p => p.pubkey === k); return p ? p.name : 'a wizard'; };
+  const me = () => info && info.me;
+  const myRole = () => { const p = info && info.participants.find(p => p.pubkey === me()); return p && p.role; };
+  const players = () => (info ? info.participants.filter(p => p.role === 'player').map(p => p.pubkey) : []);
+  const send = (data) => discordia.call('instance.send', { data, to: info.app });
+
+  function toScreen(x, y) {
+    return { sx: ORIGIN.x + (x - y) * HALF_W, sy: ORIGIN.y + (x + y) * HALF_H };
+  }
+  function tileAt(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = (clientX - rect.left) * (LOGICAL_W / rect.width);
+    const cy = (clientY - rect.top) * (LOGICAL_H / rect.height);
+    const dx = (cx - ORIGIN.x) / HALF_W;
+    const dy = (cy - ORIGIN.y) / HALF_H;
+    const x = Math.round((dx + dy) / 2);
+    const y = Math.round((dy - dx) / 2);
+    if (x < 0 || y < 0 || !state?.map?.[y]?.[x]) return null;
+    return { x, y };
+  }
+  function diamond(cx, cy, hw, hh) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - hh);
+    ctx.lineTo(cx + hw, cy);
+    ctx.lineTo(cx, cy + hh);
+    ctx.lineTo(cx - hw, cy);
+    ctx.closePath();
+  }
+  function fillDiamond(cx, cy, color, hw, hh) {
+    diamond(cx, cy, hw ?? HALF_W, hh ?? HALF_H);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+  function strokeDiamond(cx, cy, color, lw) {
+    diamond(cx, cy, HALF_W, HALF_H);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw || 1;
+    ctx.stroke();
+  }
+
+  function tileFace(color, points) {
+    ctx.beginPath();
+    for (const [i, [x, y]] of points.entries()) {
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  function drawTile(x, y, tile, t) {
+    const { sx, sy } = toScreen(x, y);
+    const variant = (x * 17 + y * 31 + x * y * 3) % 4;
+    if (tile === '#') {
+      const height = 15;
+      const top = sy - height;
+      tileFace('#455054', [[sx - HALF_W, top], [sx, top + HALF_H], [sx, sy + HALF_H], [sx - HALF_W, sy]]);
+      tileFace('#343d43', [[sx + HALF_W, top], [sx, top + HALF_H], [sx, sy + HALF_H], [sx + HALF_W, sy]]);
+      fillDiamond(sx, top, ['#788079', '#727b76', '#838980', '#7a847e'][variant]);
+      strokeDiamond(sx, top, '#525e5c', 2);
+      trace({ sx: sx - 36, sy: top - 5 }, { sx: sx + 10, sy: top + 18 }, '#a0a79b55');
+      return;
+    }
+    if (tile === 'w') {
+      fillDiamond(sx, sy, ['#255365', '#265768', '#28596a', '#285b70'][variant]);
+      strokeDiamond(sx, sy, '#79bdc03d', 1);
+      const ripple = Math.sin(t * 0.002 + (x + y) * 0.9);
+      trace({ sx: sx - 21, sy: sy + ripple * 3 }, { sx: sx + 12, sy: sy + ripple * 3 }, '#90ddd267');
+      trace({ sx: sx - 3, sy: sy + 8 }, { sx: sx + 21, sy: sy + 8 }, '#90ddd239');
+      return;
+    }
+    const path = tile === 'p';
+    fillDiamond(sx, sy, (path
+      ? ['#927654', '#9c8059', '#94795b', '#a08561']
+      : ['#40664f', '#416c50', '#456f53', '#3c654d'])[variant]);
+    strokeDiamond(sx, sy, path ? '#4e3b2c50' : '#193b3155', 1);
+    ctx.fillStyle = path ? '#dcc89b60' : '#a4ba7359';
+    for (let i = 0; i < 4; i++) {
+      const ox = ((variant * 13 + i * 17) % 58) - 29;
+      const oy = ((variant * 9 + i * 11) % 20) - 10;
+      ctx.fillRect(sx + ox, sy + oy, path ? 5 : 2, path ? 2 : 3);
+    }
+    if (tile === 't') {
+      ctx.beginPath();
+      ctx.ellipse(sx + 6, sy + 5, 22, 9, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#172c276e';
+      ctx.fill();
+      ctx.fillStyle = '#866448';
+      ctx.fillRect(sx - 3, sy - 13, 6, 17);
+      for (let layer = 0; layer < 3; layer++) {
+        const crown = sy - 5 - layer * 10;
+        const radius = 19 - layer * 3;
+        tileFace(['#1d453b', '#295744', '#3b6b4d'][layer],
+          [[sx, crown - 23], [sx + radius, crown], [sx, crown + 6], [sx - radius, crown]]);
+      }
+    }
+  }
+
+  function drawSprite(sx, sy, robe, dead, scale) {
+    const s = scale || 2.6;
+    ctx.save();
+    ctx.translate(sx, sy);
+    if (dead) {
+      ctx.rotate(Math.PI / 2);
+      ctx.globalAlpha = 0.38;
+    }
+    for (let yy = 0; yy < SPRITE.length; yy++) {
+      for (let xx = 0; xx < SPRITE[yy].length; xx++) {
+        const c = SPRITE[yy][xx];
+        const color = c === 'H' || c === 'B' ? robe[0] : c === 'b' ? robe[1] : FIXED[c];
+        if (!color) continue;
+        ctx.fillStyle = color;
+        ctx.fillRect((xx - 8) * s, (yy - SPRITE.length) * s, s, s);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawHpBar(sx, sy, hp, max) {
+    const w = 46, h = 6, y = sy + 16;
+    const pct = Math.max(0, hp) / max;
+    ctx.fillStyle = '#120c1c';
+    ctx.fillRect(sx - w / 2 - 1, y - 1, w + 2, h + 2);
+    ctx.fillStyle = pct > 0.45 ? '#3fa34d' : pct > 0.2 ? '#d9842b' : '#d94a3a';
+    ctx.fillRect(sx - w / 2, y, w * pct, h);
+    ctx.fillStyle = '#e9e3f5';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${Math.max(0, hp)}/${max}`, sx, y + 8);
+  }
+
+  function foeAt(tile) {
+    return tile && state.wizards.find(w => w.hp > 0 && w.key !== me() && w.x === tile.x && w.y === tile.y);
+  }
+
+  function targetReason(foe) {
+    if (!foe || state.attack_used) return 'spell already used';
+    const target = state.targets?.find(target => target.key === foe.key);
+    return target ? target[selectedSpell] : 'unavailable';
+  }
+
+  function routeTo(tile) {
+    if (!tile) return [];
+    const reachable = state.reachable;
+    let point = reachable.find(([x, y]) => x === tile.x && y === tile.y);
+    if (!point) return [];
+    const path = [point];
+    while (point[2] > 1) {
+      const [x, y, cost] = point;
+      point = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]
+        .map(([nx, ny]) => reachable.find(([rx, ry, c]) => rx === nx && ry === ny && c === cost - 1))
+        .find(Boolean);
+      path.unshift(point);
+    }
+    return path;
+  }
+
+  function trace(from, to, color, dashed = false) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    if (dashed) ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(from.sx, from.sy);
+    ctx.lineTo(to.sx, to.sy);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function draw(t) {
+    ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+    const playing = state && state.phase === 'playing';
+    const mapRows = state && state.map ? state.map : [];
+    for (let y = 0; y < mapRows.length; y++) {
+      for (let x = 0; x < mapRows[y].length; x++) {
+        drawTile(x, y, mapRows[y][x], t);
+      }
+    }
+
+    if (playing && state.turn === me() && state.reachable) {
+      const myTurn = state.turn === me();
+      const phase = t * 0.004;
+      for (const [x, y] of state.reachable.map(r => [r[0], r[1]])) {
+        const { sx, sy } = toScreen(x, y);
+        const pulse = 0.22 + 0.10 * Math.sin(phase + (x + y) * 0.6);
+        ctx.globalAlpha = pulse;
+        fillDiamond(sx, sy, '#9affbb', HALF_W - 3, HALF_H - 2);
+        ctx.globalAlpha = 1;
+      }
+      if (myTurn) {
+        for (const [x, y] of routeTo(hover)) {
+          const { sx, sy } = toScreen(x, y);
+          strokeDiamond(sx, sy, '#c1ffbd', 3);
+        }
+      }
+    }
+
+    // Attackable foes: red pulse on their tile.
+    if (playing && state.turn === me() && !state.attack_used) {
+      const phase = t * 0.005;
+      const caster = state.wizards.find(w => w.key === me());
+      const spell = spells[selectedSpell];
+      for (let y = 0; y < mapRows.length; y++) {
+        for (let x = 0; x < mapRows[y].length; x++) {
+          if (Math.abs(x - caster.x) + Math.abs(y - caster.y) !== spell.range) continue;
+          const { sx, sy } = toScreen(x, y);
+          ctx.globalAlpha = 0.4;
+          strokeDiamond(sx, sy, spell.color, 2);
+          ctx.globalAlpha = 1;
+        }
+      }
+      const foe = foeAt(hover);
+      if (foe) {
+        const reason = targetReason(foe);
+        trace(toScreen(caster.x, caster.y), toScreen(foe.x, foe.y), reason ? '#f58585' : spell.color, Boolean(reason));
+      }
+      for (const target of state.targets || []) {
+        if (target[selectedSpell]) continue;
+        const w = state.wizards.find(z => z.key === target.key);
+        if (!w) continue;
+        const { sx, sy } = toScreen(w.x, w.y);
+        ctx.globalAlpha = 0.30 + 0.16 * Math.sin(phase);
+        fillDiamond(sx, sy, '#ff5b3d');
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Wizards, in turn order, drawn last so the active player pops.
+    const wizards = state ? state.wizards : [];
+    const sprites = wizards.map((w, i) => {
+      const route = walking.get(w.key);
+      while (route?.length && t >= route[0].end) route.shift();
+      const walk = route?.[0];
+      if (!walk) {
+        walking.delete(w.key);
+        return { w, i, ...toScreen(w.x, w.y) };
+      }
+      const elapsed = Math.max(0, t - walk.start) / STEP_MS;
+      const step = Math.floor(elapsed);
+      const progress = elapsed - step;
+      const [x0, y0] = walk.path[step];
+      const [x1, y1] = walk.path[step + 1];
+      return { w, i, ...toScreen(x0 + (x1 - x0) * progress, y0 + (y1 - y0) * progress) };
+    }).sort((a, b) => a.sy - b.sy);
+    sprites.forEach(({ w, i, sx, sy }) => {
+      const robe = ROBES[i % ROBES.length];
+      const dead = w.hp <= 0;
+      // Active-wizard ring.
+      if (state.phase === 'playing' && w.key === state.turn) {
+        ctx.globalAlpha = 0.5;
+        diamond(sx, sy, HALF_W + 7, HALF_H + 5);
+        ctx.strokeStyle = '#ffd54a';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.beginPath();
+      ctx.ellipse(sx, sy + 3, 22, 8, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#15221db0';
+      ctx.fill();
+      drawSprite(sx, sy + 6, robe, dead, 3.1);
+      drawHpBar(sx, sy, w.hp, MAX_HP);
+      if (w.chilled && !dead) strokeDiamond(sx, sy, spells.freeze.color, 3);
+      if (w.shielded && !dead) {
+        ctx.save();
+        ctx.strokeStyle = SHIELD_COLOR;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy - 14, 24, 38, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (state.phase !== 'lobby') {
+        ctx.font = 'bold 13px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#000000';
+        ctx.fillText(nameOf(w.key), sx + 1, sy + 42 + 1);
+        ctx.fillStyle = w.key === me() ? '#ffd54a' : '#fff';
+        ctx.fillText(nameOf(w.key), sx, sy + 42);
+      }
+    });
+
+    // Floaters (damage numbers).
+    const now = performance.now();
+    casts = casts.filter(cast => now - cast.born < cast.duration);
+    for (const cast of casts) {
+      const age = (now - cast.born) / cast.duration;
+      ctx.save();
+      ctx.globalAlpha = 1 - age * 0.65;
+      ctx.strokeStyle = cast.color;
+      ctx.fillStyle = cast.color;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      if (cast.spell === 'fireball') {
+        const x = cast.from.sx + (cast.to.sx - cast.from.sx) * age;
+        const y = cast.from.sy + (cast.to.sy - cast.from.sy) * age - 28 - Math.sin(Math.PI * age) * 32;
+        ctx.shadowBlur = 18;
+        ctx.shadowColor = cast.color;
+        ctx.arc(x, y, 9, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.ellipse(cast.to.sx, cast.to.sy, 12 + 46 * age, 6 + 23 * age, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    floaters = floaters.filter(f => now - f.born < 1000);
+    for (const f of floaters) {
+      if (now < f.born) continue;
+      const age = (now - f.born) / 1000;
+      const { sx, sy } = toScreen(f.x, f.y);
+      ctx.globalAlpha = 1 - age;
+      ctx.font = 'bold 22px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#000';
+      ctx.fillText(f.text, sx + 2, sy - 34 - age * 38 + 2);
+      ctx.fillStyle = f.color;
+      ctx.fillText(f.text, sx, sy - 34 - age * 38);
+      ctx.globalAlpha = 1;
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  function render() {
+    if (!info || !state) return;
+    const playing = state.phase === 'playing';
+    const myTurn = playing && state.turn === me();
+    const status = $('status');
+    status.className = myTurn ? 'mine' : '';
+    if (!heardFromApp) status.textContent = 'Waiting for the Wizards 2 app to answer - its bot has to be running.';
+    else if (!state && !playing) status.textContent = 'The arena is open';
+    else if (state.phase === 'over') status.textContent = state.winner ? 'Winner: ' + nameOf(state.winner) + '!' : 'Nobody is left standing.';
+    else if (playing) status.textContent = (myTurn ? 'Your turn' : nameOf(state.turn) + "'s turn") + ' · ' + state.arena;
+    else status.textContent = 'The arena is open';
+
+    const lobby = $('lobby');
+    lobby.innerHTML = '';
+    if (myRole() === 'player' && players().length >= 2 && !playing) {
+      const b = document.createElement('button');
+      b.className = 'primary';
+      b.textContent = state.phase === 'over' ? 'Rematch' : 'Start the game';
+      b.disabled = waiting;
+      b.onclick = () => { waiting = true; render(); send({ t: 'start' }).catch(() => { waiting = false; render(); }); };
+      lobby.appendChild(b);
+      lobby.insertAdjacentHTML('beforeend', '<span>' + players().length + ' player' + (players().length === 1 ? '' : 's') + ' seated</span>');
+    } else if (!playing && players().length < 2) {
+      lobby.textContent = players().length === 1 ? 'Waiting for a second player (up to 4).' : 'Waiting for players to join.';
+    } else if (!playing) {
+      lobby.textContent = 'Watching - a player starts the game.';
+    }
+
+    const controls = $('controls');
+    controls.innerHTML = '';
+    if (playing && myTurn) {
+      const b = document.createElement('button');
+      if (!state.attack_used) {
+        for (const [id, spell] of Object.entries(spells)) {
+          const choice = document.createElement('button');
+          choice.textContent = spell.name + ' · Range ' + spell.range + ' · ' + spell.odds;
+          choice.className = id + (selectedSpell === id ? ' primary' : '');
+          choice.setAttribute('aria-pressed', selectedSpell === id);
+          choice.disabled = waiting;
+          choice.onclick = () => { selectedSpell = id; render(); };
+          controls.appendChild(choice);
+        }
+        const shield = document.createElement('button');
+        shield.className = 'shield';
+        const shieldActive = state.wizards.some(w => w.key === me() && w.shielded);
+        shield.textContent = shieldActive ? 'Shield active' : 'Cast Shield · Blocks 1 hit';
+        shield.disabled = waiting || shieldActive;
+        shield.onclick = () => {
+          waiting = true;
+          render();
+          send({ t: 'shield' }).catch(() => { waiting = false; render(); });
+        };
+        controls.appendChild(shield);
+      }
+      b.textContent = 'End turn';
+      b.disabled = waiting;
+      b.onclick = () => { waiting = true; render(); send({ t: 'end' }).catch(() => { waiting = false; render(); }); };
+      controls.appendChild(b);
+      controls.insertAdjacentHTML('beforeend',
+        '<span>Moves: ' + state.move_points + ' &nbsp;|&nbsp; Spell: ' + (state.attack_used ? 'used' : 'ready') + '</span>');
+    }
+
+    updateHint();
+
+    const log = $('log');
+    log.innerHTML = '';
+    (state.log || []).slice().reverse().forEach(line => {
+      const li = document.createElement('li');
+      li.textContent = describe(line);
+      log.appendChild(li);
+    });
+  }
+
+  function describe(l) {
+    switch (l.k) {
+      case 'start': return 'Game starts - ' + l.count + ' wizards in the arena';
+      case 'init': return 'Initiative: ' + nameOf(l.who) + ' rolls ' + l.roll;
+      case 'tie': return 'A tie! ' + l.who.map(nameOf).join(' and ') + ' roll again';
+      case 'move': return nameOf(l.who) + ' moves (' + l.x + ',' + l.y + '), cost ' + l.cost;
+      case 'shield': return nameOf(l.who) + ' casts Shield';
+      case 'attack':
+        if (l.blocked) return nameOf(l.target) + ' blocks ' + spells[l.spell].name + ' with Shield';
+        return nameOf(l.by) + ' casts ' + spells[l.spell].name + ' on ' + nameOf(l.target) + (l.damage ? ' for ' + l.damage : ' and misses') + (l.chilled ? ' · loses 1 move next turn' : '');
+      case 'down': return nameOf(l.who) + ' falls!';
+      case 'end': return nameOf(l.who) + ' ends the turn';
+      case 'skip': return nameOf(l.who) + ' took too long';
+      case 'left': return nameOf(l.who) + ' left the game';
+      case 'win': return nameOf(l.who) + ' is the last wizard standing!';
+      default: return '';
+    }
+  }
+
+  function canvasTile(ev) {
+    return tileAt(ev.clientX, ev.clientY);
+  }
+
+  function updateHint() {
+    if (state?.phase !== 'playing') {
+      $('hint').textContent = '';
+      return;
+    }
+    if (state.turn !== me()) {
+      $('hint').textContent = 'Waiting for ' + nameOf(state.turn) + '…';
+      return;
+    }
+    const foe = foeAt(hover);
+    const path = routeTo(hover);
+    if (foe) {
+      const reason = targetReason(foe);
+      $('hint').textContent = spells[selectedSpell].name + ' → ' + nameOf(foe.key) + ' · ' + (reason || 'click to cast');
+    } else if (path.length) {
+      $('hint').textContent = path.length + ' move cost · ' + (state.move_points - path.length) + ' left after moving';
+    } else {
+      $('hint').textContent = state.attack_used ? 'Choose a reachable tile.' : 'Fireball can be blocked by cover. Freeze costs the target 1 move next turn.';
+    }
+  }
+
+  canvas.addEventListener('pointermove', ev => {
+    hover = canvasTile(ev);
+    let cursor = 'default';
+    if (state?.phase === 'playing' && state.turn === me() && !waiting) {
+      const foe = foeAt(hover);
+      if (foe && !targetReason(foe)) cursor = 'crosshair';
+      else if (routeTo(hover).length) cursor = 'pointer';
+    }
+    canvas.style.cursor = cursor;
+    updateHint();
+  });
+
+  canvas.addEventListener('pointerleave', () => {
+    hover = null;
+    updateHint();
+  });
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (!state || state.phase !== 'playing' || state.turn !== me() || waiting) return;
+    const tile = canvasTile(ev);
+    if (!tile) return;
+    const foe = foeAt(tile);
+    if (foe && !targetReason(foe)) {
+      waiting = true; render();
+      send({ t: 'attack', target: foe.key, spell: selectedSpell }).catch(() => { waiting = false; render(); });
+      return;
+    }
+    if (state.reachable.some(r => r[0] === tile.x && r[1] === tile.y)) {
+      waiting = true; render();
+      send({ t: 'move', x: tile.x, y: tile.y }).catch(() => { waiting = false; render(); });
+    }
+  });
+
+  function animate(last) {
+    if (!last) return;
+    const now = performance.now();
+    if (last.k === 'move' && last.path?.length > 1) {
+      const route = walking.get(last.who) || [];
+      const start = Math.max(now, route.at(-1)?.end ?? now);
+      route.push({ path: last.path, start, end: start + (last.path.length - 1) * STEP_MS });
+      walking.set(last.who, route);
+    } else if (last.k === 'shield') {
+      const w = state.wizards.find(z => z.key === last.who);
+      if (w) floaters.push({ x: w.x, y: w.y, text: 'SHIELD', color: SHIELD_COLOR, born: now });
+    } else if (last.k === 'attack') {
+      const w = state.wizards.find(z => z.key === last.target);
+      const caster = state.wizards.find(z => z.key === last.by);
+      if (!w || !caster) return;
+      const color = spells[last.spell].color;
+      const duration = last.spell === 'fireball' ? 360 : 520;
+      casts.push({
+        spell: last.spell, color, born: now, duration,
+        from: toScreen(caster.x, caster.y), to: toScreen(w.x, w.y),
+      });
+      const text = last.blocked ? 'BLOCKED' : last.damage ? '-' + last.damage : 'MISS';
+      floaters.push({ x: w.x, y: w.y, text, color: last.blocked ? SHIELD_COLOR : color, born: now + (last.spell === 'fireball' ? duration : 0) });
+    }
+  }
+
+  discordia.on('instance.update', (next) => { info = next; render(); });
+  discordia.on('instance.message', (e) => {
+    if (!info || e.from !== info.app) return;
+    const d = e.data || {};
+    heardFromApp = true;
+    if (d.t === 'state') {
+      const fresh = d.seq !== seenSeq;
+      if (d.phase === 'playing' && state && state.phase !== 'playing') {
+        walking.clear();
+        floaters = [];
+      }
+      state = d;
+      seenSeq = d.seq;
+      waiting = false;
+      if (fresh && d.last) animate(d.last);
+      render();
+    } else if (d.t === 'error') {
+      waiting = false;
+      render();
+      $('hint').textContent = d.message;
+    }
+  });
+
+  discordia.call('instance.info').then((i) => {
+    info = i;
+    render();
+    if (myRole() === 'player') send({ t: 'hello' }).catch(() => {});
+  }).catch(() => { $('status').textContent = 'This game has ended.'; });
+
+  requestAnimationFrame(draw);
+</script>
+</body>
+</html>

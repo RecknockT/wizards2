@@ -1,0 +1,805 @@
+use rand::Rng;
+use serde_json::{Value, json};
+
+pub const MAX_HP: i32 = 24;
+pub const MAX_PLAYERS: usize = 4;
+pub const MOVE_POINTS: i32 = 3;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spell {
+    Fireball,
+    Freeze,
+}
+
+impl Spell {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "fireball" => Some(Self::Fireball),
+            "freeze" => Some(Self::Freeze),
+            _ => None,
+        }
+    }
+
+    fn range(self) -> i32 {
+        match self {
+            Self::Fireball => 4,
+            Self::Freeze => 2,
+        }
+    }
+
+    fn roll(self, rng: &mut impl Rng) -> (&'static str, i32) {
+        let (name, chance, damage) = match self {
+            Self::Fireball => ("fireball", 0.4, 8..=11),
+            Self::Freeze => ("freeze", 0.6, 5..=7),
+        };
+        (name, if rng.gen_bool(chance) { rng.gen_range(damage) } else { 0 })
+    }
+}
+pub const MAP_SIZE: usize = 11;
+const LOG_LINES: usize = 12;
+
+// Corners are the spawns, so the map must leave them walkable every time.
+const SPAWNS: [(i32, i32); 4] = [
+    (2, 2),
+    (8, 8),
+    (8, 2),
+    (2, 8),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tile {
+    Grass,
+    Path,
+    Water,
+    Tree,
+    Wall,
+}
+
+#[derive(Clone, Debug)]
+pub struct Map {
+    pub width: usize,
+    pub height: usize,
+    pub grid: Vec<Vec<Tile>>,
+    name: &'static str,
+}
+
+impl Map {
+    pub fn new(width: usize, height: usize) -> Self {
+        Map { width, height, grid: vec![vec![Tile::Grass; width]; height], name: "" }
+    }
+
+    pub fn in_bounds(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32
+    }
+
+    pub fn tile_at(&self, x: i32, y: i32) -> Option<Tile> {
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        Some(self.grid[y as usize][x as usize])
+    }
+
+    pub fn walkable(&self, x: i32, y: i32) -> bool {
+        match self.tile_at(x, y) {
+            Some(Tile::Wall) | Some(Tile::Water) | Some(Tile::Tree) | None => false,
+            Some(_) => true,
+        }
+    }
+
+    pub fn neighbors(&self, x: i32, y: i32) -> impl Iterator<Item = (i32, i32)> {
+        [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)].into_iter()
+    }
+
+    pub fn reachable(
+        &self,
+        start_x: i32,
+        start_y: i32,
+        max_cost: i32,
+        is_blocked: &dyn Fn(i32, i32) -> bool,
+    ) -> std::collections::HashMap<(i32, i32), i32> {
+        let mut cost: std::collections::HashMap<(i32, i32), i32> = std::collections::HashMap::new();
+        cost.insert((start_x, start_y), 0);
+        let mut frontier: Vec<(i32, i32)> = vec![(start_x, start_y)];
+        while let Some((x, y)) = frontier.pop() {
+            let c = cost[&(x, y)];
+            if c >= max_cost {
+                continue;
+            }
+            for (nx, ny) in self.neighbors(x, y) {
+                if !self.walkable(nx, ny) || is_blocked(nx, ny) {
+                    continue;
+                }
+                if cost.get(&(nx, ny)).is_some_and(|&existing| existing <= c + 1) {
+                    continue;
+                }
+                cost.insert((nx, ny), c + 1);
+                frontier.push((nx, ny));
+            }
+        }
+        cost.remove(&(start_x, start_y));
+        cost
+    }
+
+    pub fn generate(rng: &mut impl Rng) -> Self {
+        Self::arena(rng.gen_range(0..2))
+    }
+
+    fn arena(index: usize) -> Self {
+        let (name, rows) = [
+            ("Broken Cloister", [
+                "###########",
+                "#ggggggggg#",
+                "#gppgggppg#",
+                "#gpg#g#gpg#",
+                "#ggg#g#ggg#",
+                "#ppppppppp#",
+                "#ggg#g#ggg#",
+                "#gpg#g#gpg#",
+                "#gppgggppg#",
+                "#ggggggggg#",
+                "###########",
+            ]),
+            ("Twin Pools", [
+                "###########",
+                "#ggggggggg#",
+                "#gppgtgppg#",
+                "#gpgwgwgpg#",
+                "#gggwgwggg#",
+                "#ppppppppp#",
+                "#gggwgwggg#",
+                "#gpgwgwgpg#",
+                "#gppgtgppg#",
+                "#ggggggggg#",
+                "###########",
+            ]),
+        ][index];
+        let mut map = Self::new(MAP_SIZE, MAP_SIZE);
+        map.name = name;
+        for (y, row) in rows.iter().enumerate() {
+            for (x, tile) in row.bytes().enumerate() {
+                map.grid[y][x] = match tile {
+                    b'#' => Tile::Wall,
+                    b'w' => Tile::Water,
+                    b't' => Tile::Tree,
+                    b'p' => Tile::Path,
+                    _ => Tile::Grass,
+                };
+            }
+        }
+        map
+    }
+
+    fn clear_shot(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        let (mut x, mut y) = from;
+        let dx = (to.0 - x).abs();
+        let dy = (to.1 - y).abs();
+        let sx = (to.0 - x).signum();
+        let sy = (to.1 - y).signum();
+        let blocks = |x, y| matches!(self.tile_at(x, y), Some(Tile::Tree | Tile::Wall));
+        let (mut ix, mut iy) = (0, 0);
+        while (x, y) != to {
+            let horizontal = (2 * ix + 1) * dy;
+            let vertical = (2 * iy + 1) * dx;
+            if horizontal == vertical && (blocks(x + sx, y) || blocks(x, y + sy)) {
+                return false;
+            }
+            if horizontal <= vertical {
+                x += sx;
+                ix += 1;
+            }
+            if vertical <= horizontal {
+                y += sy;
+                iy += 1;
+            }
+            if (x, y) != to && blocks(x, y) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn to_json(&self) -> Vec<String> {
+        self.grid
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|t| match t {
+                        Tile::Grass => 'g',
+                        Tile::Path => 'p',
+                        Tile::Water => 'w',
+                        Tile::Tree => 't',
+                        Tile::Wall => '#',
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Lobby,
+    Playing,
+    Over,
+}
+
+#[derive(Clone, Debug)]
+pub struct Wizard {
+    pub key: String,
+    pub hp: i32,
+    pub initiative: u8,
+    pub x: i32,
+    pub y: i32,
+    chilled: bool,
+    shielded: bool,
+}
+
+/// One instance of the game. Every roll happens here, on the bot: a page that
+/// rolled for itself could pick its own numbers.
+#[derive(Debug)]
+pub struct Game {
+    pub phase: Phase,
+    pub map: Map,
+    /// In turn order, highest initiative first.
+    pub wizards: Vec<Wizard>,
+    turn: usize,
+    move_points: i32,
+    attack_used: bool,
+    log: Vec<Value>,
+    last: Option<Value>,
+    winner: Option<String>,
+    /// Bumped on every change, so a page animates each action exactly once.
+    seq: u64,
+}
+
+impl Default for Game {
+    fn default() -> Self {
+        Game {
+            phase: Phase::Lobby,
+            map: Map::new(MAP_SIZE, MAP_SIZE),
+            wizards: Vec::new(),
+            turn: 0,
+            move_points: MOVE_POINTS,
+            attack_used: false,
+            log: Vec::new(),
+            last: None,
+            winner: None,
+            seq: 0,
+        }
+    }
+}
+
+impl Game {
+    pub fn current(&self) -> Option<&str> {
+        (self.phase == Phase::Playing).then(|| self.wizards[self.turn].key.as_str())
+    }
+
+    pub fn start(&mut self, players: &[String], rng: &mut impl Rng) -> Result<(), String> {
+        if self.phase == Phase::Playing {
+            return Err("a game is already on".into());
+        }
+        if !(2..=MAX_PLAYERS).contains(&players.len()) {
+            return Err(format!("a game needs 2 to {MAX_PLAYERS} players"));
+        }
+        self.map = Map::generate(rng);
+        let rolls = self.roll_initiative(players, rng);
+        self.wizards = rolls
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, initiative))| Wizard {
+                key,
+                hp: MAX_HP,
+                initiative,
+                x: SPAWNS[i].0,
+                y: SPAWNS[i].1,
+                chilled: false,
+                shielded: false,
+            })
+            .collect();
+        self.turn = 0;
+        self.move_points = MOVE_POINTS;
+        self.attack_used = false;
+        self.log.clear();
+        self.last = None;
+        self.winner = None;
+        self.phase = Phase::Playing;
+        self.seq += 1;
+        self.note(json!({ "k": "start", "count": self.wizards.len() }));
+        Ok(())
+    }
+
+    /// Everybody rolls a d20; anyone sharing a number with someone else rolls
+    /// again, until every number is different.
+    fn roll_initiative(&mut self, players: &[String], rng: &mut impl Rng) -> Vec<(String, u8)> {
+        let mut rolls: Vec<(String, u8)> = players
+            .iter()
+            .map(|k| (k.clone(), rng.gen_range(1..=20)))
+            .collect();
+        for (k, r) in &rolls {
+            self.note(json!({ "k": "init", "who": k, "roll": r }));
+        }
+        loop {
+            let tied: Vec<usize> = (0..rolls.len())
+                .filter(|&i| rolls.iter().filter(|(_, r)| *r == rolls[i].1).count() > 1)
+                .collect();
+            if tied.is_empty() {
+                break;
+            }
+            let who: Vec<&String> = tied.iter().map(|&i| &rolls[i].0).collect();
+            self.note(json!({ "k": "tie", "who": who }));
+            for i in tied {
+                rolls[i].1 = rng.gen_range(1..=20);
+                self.note(json!({ "k": "init", "who": rolls[i].0, "roll": rolls[i].1 }));
+            }
+        }
+        rolls.sort_by_key(|r| std::cmp::Reverse(r.1));
+        rolls
+    }
+
+    /// Reachable tiles for the player whose turn it is, with the path cost.
+    pub fn reachable(&self) -> std::collections::HashMap<(i32, i32), i32> {
+        if self.phase != Phase::Playing {
+            return std::collections::HashMap::new();
+        }
+        let wiz = &self.wizards[self.turn];
+        let blocked: std::collections::HashSet<(i32, i32)> = self.wizards
+            .iter()
+            .filter(|w| w.hp > 0 && w.key != wiz.key)
+            .map(|w| (w.x, w.y))
+            .collect();
+        self.map.reachable(wiz.x, wiz.y, self.move_points, &|x, y| blocked.contains(&(x, y)))
+    }
+
+    fn spell_obstacle(&self, caster: &Wizard, target: &Wizard, spell: Spell) -> Option<&'static str> {
+        let distance = (target.x - caster.x).abs() + (target.y - caster.y).abs();
+        if distance > spell.range() {
+            return Some("out of range");
+        }
+        if spell == Spell::Fireball && !self.map.clear_shot((caster.x, caster.y), (target.x, target.y)) {
+            return Some("blocked by cover");
+        }
+        None
+    }
+
+    fn targets(&self) -> Vec<Value> {
+        if self.phase != Phase::Playing || self.attack_used {
+            return Vec::new();
+        }
+        let caster = &self.wizards[self.turn];
+        self.wizards.iter()
+            .filter(|w| w.hp > 0 && w.key != caster.key)
+            .map(|w| json!({
+                "key": w.key,
+                "fireball": self.spell_obstacle(caster, w, Spell::Fireball),
+                "freeze": self.spell_obstacle(caster, w, Spell::Freeze),
+            }))
+            .collect()
+    }
+
+    pub fn step(&mut self, by: &str, x: i32, y: i32) -> Result<(), String> {
+        if self.current() != Some(by) {
+            return Err("it isn't your turn".into());
+        }
+        let i = self.wizards.iter().position(|w| w.key == by).unwrap();
+        let reachable = self.reachable();
+        let Some(&cost) = reachable.get(&(x, y)) else {
+            return Err("can't reach that tile".into());
+        };
+        let start = (self.wizards[i].x, self.wizards[i].y);
+        let mut tile = (x, y);
+        let mut path = vec![tile];
+        for distance in (1..cost).rev() {
+            tile = self.map.neighbors(tile.0, tile.1)
+                .find(|neighbor| reachable.get(neighbor) == Some(&distance))
+                .expect("every reachable tile has a predecessor");
+            path.push(tile);
+        }
+        path.push(start);
+        path.reverse();
+        self.wizards[i].x = x;
+        self.wizards[i].y = y;
+        self.move_points -= cost;
+        self.seq += 1;
+        let action = json!({ "k": "move", "who": by, "x": x, "y": y, "cost": cost, "path": path });
+        self.last = Some(action.clone());
+        self.note(action);
+        Ok(())
+    }
+
+    pub fn attack(&mut self, by: &str, target: &str, spell: Spell, rng: &mut impl Rng) -> Result<(), String> {
+        if self.current() != Some(by) {
+            return Err("it isn't your turn".into());
+        }
+        if target == by {
+            return Err("a wizard can't target themself".into());
+        }
+        let i = self.wizards.iter().position(|w| w.key == by).unwrap();
+        let t = self
+            .wizards
+            .iter()
+            .position(|w| w.key == target && w.hp > 0)
+            .ok_or("that wizard isn't standing")?;
+        if let Some(reason) = self.spell_obstacle(&self.wizards[i], &self.wizards[t], spell) {
+            return Err(reason.into());
+        }
+        if self.attack_used {
+            return Err("already attacked this turn".into());
+        }
+        self.attack_used = true;
+        let (name, rolled_damage) = spell.roll(rng);
+        let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
+        let damage = if blocked { 0 } else { rolled_damage };
+        let chilled = spell == Spell::Freeze && damage > 0 && self.wizards[t].hp > damage;
+        self.wizards[t].chilled |= chilled;
+        self.wizards[t].hp = (self.wizards[t].hp - damage).max(0);
+        self.seq += 1;
+        let action = json!({
+            "k": "attack",
+            "by": by,
+            "target": target,
+            "damage": damage,
+            "spell": name, "chilled": chilled, "blocked": blocked,
+        });
+        self.note(action.clone());
+        if self.wizards[t].hp == 0 {
+            self.note(json!({ "k": "down", "who": target }));
+            self.check_over();
+        }
+        self.last = Some(action);
+        Ok(())
+    }
+
+    pub fn shield(&mut self, by: &str) -> Result<(), String> {
+        if self.current() != Some(by) {
+            return Err("it isn't your turn".into());
+        }
+        if self.attack_used {
+            return Err("already cast a spell this turn".into());
+        }
+        let wizard = &mut self.wizards[self.turn];
+        if wizard.shielded {
+            return Err("your shield is already active".into());
+        }
+        wizard.shielded = true;
+        self.attack_used = true;
+        self.seq += 1;
+        let action = json!({ "k": "shield", "who": by });
+        self.note(action.clone());
+        self.last = Some(action);
+        Ok(())
+    }
+
+    /// A turn nobody took in time ends, like a player ending it by hand.
+    pub fn end_turn(&mut self, who: Option<&str>) {
+        if self.phase != Phase::Playing {
+            return;
+        }
+        self.last = None;
+        let key = who.unwrap_or(self.wizards[self.turn].key.as_str());
+        self.note(json!({ "k": "end", "who": key }));
+        self.advance_turn();
+        self.seq += 1;
+    }
+
+    pub fn skip(&mut self) {
+        self.end_turn(None);
+    }
+
+    pub fn end_by_player(&mut self, by: &str) -> Result<(), String> {
+        if self.current() != Some(by) {
+            return Err("it isn't your turn".into());
+        }
+        self.end_turn(Some(by));
+        Ok(())
+    }
+
+    /// Leaving mid-game is losing it.
+    pub fn forfeit(&mut self, key: &str) {
+        if self.phase != Phase::Playing {
+            return;
+        }
+        let Some(i) = self.wizards.iter().position(|w| w.key == key && w.hp > 0) else {
+            return;
+        };
+        let turning = self.turn == i;
+        self.wizards[i].hp = 0;
+        self.last = None;
+        self.note(json!({ "k": "left", "who": key }));
+        self.seq += 1;
+        if turning {
+            self.advance_turn();
+        } else {
+            self.check_over();
+        }
+    }
+
+    fn advance_turn(&mut self) {
+        self.move_points = MOVE_POINTS;
+        self.attack_used = false;
+        let n = self.wizards.len();
+        for step in 1..=n {
+            let next = (self.turn + step) % n;
+            if self.wizards[next].hp > 0 {
+                self.turn = next;
+                if std::mem::take(&mut self.wizards[next].chilled) {
+                    self.move_points -= 1;
+                }
+                return;
+            }
+        }
+    }
+
+    fn check_over(&mut self) -> bool {
+        let standing: Vec<&Wizard> = self.wizards.iter().filter(|w| w.hp > 0).collect();
+        if standing.len() > 1 {
+            return false;
+        }
+        self.winner = standing.first().map(|w| w.key.clone());
+        self.phase = Phase::Over;
+        self.last = None;
+        self.seq += 1;
+        if let Some(w) = self.winner.clone() {
+            self.note(json!({ "k": "win", "who": w }));
+        }
+        true
+    }
+
+    fn note(&mut self, line: Value) {
+        self.log.push(line);
+        if self.log.len() > LOG_LINES {
+            self.log.remove(0);
+        }
+    }
+
+    pub fn state(&self) -> Value {
+        json!({
+            "t": "state",
+            "seq": self.seq,
+            "phase": match self.phase {
+                Phase::Lobby => "lobby",
+                Phase::Playing => "playing",
+                Phase::Over => "over",
+            },
+            "arena": self.map.name, "map": self.map.to_json(),
+            "wizards": self.wizards.iter().map(|w| json!({
+                "key": w.key, "hp": w.hp, "initiative": w.initiative,
+                "x": w.x, "y": w.y, "chilled": w.chilled, "shielded": w.shielded,
+            })).collect::<Vec<_>>(),
+            "turn": self.current(),
+            "move_points": self.move_points,
+            "attack_used": self.attack_used,
+            "reachable": self.reachable().iter().map(|((x, y), &c)| json!([x, y, c])).collect::<Vec<_>>(),
+            "targets": self.targets(),
+            "log": self.log,
+            "last": self.last,
+            "winner": self.winner,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    fn keys(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("w{i}")).collect()
+    }
+
+    #[test]
+    fn initiative_orders_everyone_and_leaves_no_ties() {
+        for seed in 0..200 {
+            let mut g = Game::default();
+            g.start(&keys(4), &mut StdRng::seed_from_u64(seed)).unwrap();
+            let rolls: Vec<u8> = g.wizards.iter().map(|w| w.initiative).collect();
+            assert!(rolls.windows(2).all(|p| p[0] > p[1]), "{rolls:?}");
+            assert!(rolls.iter().all(|r| (1..=20).contains(r)));
+            assert_eq!(g.current(), Some(g.wizards[0].key.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_game_needs_two_to_four() {
+        let rng = &mut StdRng::seed_from_u64(1);
+        assert!(Game::default().start(&keys(1), rng).is_err());
+        assert!(Game::default().start(&keys(5), rng).is_err());
+        assert!(Game::default().start(&keys(2), rng).is_ok());
+        assert!(Game::default().start(&keys(4), rng).is_ok());
+    }
+
+    #[test]
+    fn spawn_tiles_are_walkable_and_map_is_walled() {
+        for seed in 0..50 {
+            let mut g = Game::default();
+            g.start(&keys(4), &mut StdRng::seed_from_u64(seed)).unwrap();
+            for w in g.wizards.iter() {
+                assert!(g.map.walkable(w.x, w.y), "spawn ({}, {}) not walkable", w.x, w.y);
+            }
+            assert!(!g.map.walkable(0, 0));
+            assert!(g.map.walkable(3, 3));
+        }
+    }
+
+    #[test]
+    fn only_the_active_wizard_moves_and_attacks() {
+        let rng = &mut StdRng::seed_from_u64(7);
+        let mut g = Game::default();
+        g.start(&keys(2), rng).unwrap();
+        let (first, second) = (g.wizards[0].key.clone(), g.wizards[1].key.clone());
+        assert!(g.step(&second, 3, 2).is_err());
+        assert!(g.attack(&second, &first, Spell::Freeze, rng).is_err());
+        assert!(g.step(&first, 3, 2).is_ok());
+        assert_eq!(g.wizards[0].x, 3);
+        assert!(g.attack(&first, &first, Spell::Freeze, rng).is_err());
+        assert!(g.attack(&first, &second, Spell::Freeze, rng).is_err());
+    }
+
+    #[test]
+    fn a_move_costs_points_and_blocks_unreachable_tiles() {
+        let rng = &mut StdRng::seed_from_u64(11);
+        let mut g = Game::default();
+        g.start(&keys(4), rng).unwrap();
+        let active = g.current().unwrap().to_string();
+        let i = g.wizards.iter().position(|w| w.key == active).unwrap();
+        let (sx, sy) = (g.wizards[i].x, g.wizards[i].y);
+        let before = g.move_points;
+        g.step(&active, sx + 1, sy).unwrap();
+        assert_eq!(g.wizards[i].x, sx + 1);
+        assert_eq!(g.move_points, before - 1);
+        assert_eq!(g.state()["last"]["path"], json!([[sx, sy], [sx + 1, sy]]));
+        assert!(g.step(&active, sx + 4, sy).is_err());
+    }
+
+    #[test]
+    fn casting_consumes_the_attack_even_on_a_miss() {
+        let rng = &mut StdRng::seed_from_u64(13);
+        let mut g = Game::default();
+        g.start(&keys(2), rng).unwrap();
+        let (first, second) = (g.wizards[0].key.clone(), g.wizards[1].key.clone());
+        g.wizards[0].x = 3;
+        g.wizards[0].y = 3;
+        g.wizards[1].x = 4;
+        g.wizards[1].y = 3;
+        let hp_before = g.wizards[1].hp;
+        g.attack(&first, &second, Spell::Freeze, rng).unwrap();
+        let dealt = hp_before - g.wizards[1].hp;
+        assert!(dealt == 0 || (5..=7).contains(&dealt), "damage {dealt}");
+        assert!(g.attack(&first, &second, Spell::Freeze, rng).is_err());
+        g.end_by_player(&first).unwrap();
+        assert_eq!(g.wizards[0].hp, 24);
+    }
+
+    #[test]
+    fn shield_survives_misses_and_blocks_one_hit_and_its_effect() {
+        let mut rng = StdRng::seed_from_u64(41);
+        let mut g = Game::default();
+        g.start(&keys(2), &mut rng).unwrap();
+        let first = g.wizards[0].key.clone();
+        let second = g.wizards[1].key.clone();
+        (g.wizards[0].x, g.wizards[0].y) = (3, 5);
+        (g.wizards[1].x, g.wizards[1].y) = (4, 5);
+        assert!(g.shield(&second).is_err());
+        g.shield(&first).unwrap();
+        assert!(g.attack(&first, &second, Spell::Freeze, &mut rng).is_err());
+        g.end_by_player(&first).unwrap();
+
+        let mut miss = rand::rngs::mock::StepRng::new(u64::MAX, 0);
+        g.attack(&second, &first, Spell::Freeze, &mut miss).unwrap();
+        assert!(g.wizards[0].shielded);
+        g.end_by_player(&second).unwrap();
+        assert!(g.shield(&first).is_err());
+        assert!(!g.attack_used);
+        g.end_by_player(&first).unwrap();
+
+        let mut hit = rand::rngs::mock::StepRng::new(0, 0);
+        g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
+        assert_eq!(g.state()["last"]["blocked"], true);
+        assert!(!g.wizards[0].shielded);
+        assert!(!g.wizards[0].chilled);
+        assert_eq!(g.wizards[0].hp, MAX_HP);
+        g.end_by_player(&second).unwrap();
+        assert_eq!(g.move_points, MOVE_POINTS);
+        g.end_by_player(&first).unwrap();
+        g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
+        assert!(g.wizards[0].hp < MAX_HP);
+        assert!(g.wizards[0].chilled);
+    }
+
+    #[test]
+    fn compact_arenas_connect_all_spawns() {
+        for index in 0..2 {
+            let map = Map::arena(index);
+            for (x, y) in SPAWNS {
+                assert!(map.reachable(x, y, 20, &|_, _| false).contains_key(&(5, 5)));
+            }
+        }
+    }
+
+    #[test]
+    fn spell_range_cover_and_freeze_turn_penalty() {
+        let rng = &mut StdRng::seed_from_u64(29);
+        let mut g = Game::default();
+        g.start(&keys(2), rng).unwrap();
+        g.map = Map::arena(0);
+        let first = g.wizards[0].key.clone();
+        let second = g.wizards[1].key.clone();
+
+        (g.wizards[0].x, g.wizards[0].y) = (3, 3);
+        (g.wizards[1].x, g.wizards[1].y) = (5, 3);
+        assert_eq!(g.attack(&first, &second, Spell::Fireball, rng), Err("blocked by cover".into()));
+        assert!(!g.attack_used);
+        assert!(!Map::arena(1).clear_shot((3, 2), (7, 2)));
+        assert!(Map::arena(1).clear_shot((3, 4), (7, 4)));
+
+        (g.wizards[0].x, g.wizards[0].y) = (2, 5);
+        (g.wizards[1].x, g.wizards[1].y) = (6, 5);
+        assert_eq!(g.targets()[0]["fireball"], Value::Null);
+        assert_eq!(g.targets()[0]["freeze"], "out of range");
+        g.wizards[1].x = 7;
+        assert_eq!(g.targets()[0]["fireball"], "out of range");
+        g.wizards[1].x = 4;
+        for _ in 0..20 {
+            g.attack(&first, &second, Spell::Freeze, rng).unwrap();
+            if g.wizards[1].chilled {
+                break;
+            }
+            g.end_by_player(&first).unwrap();
+            assert_eq!(g.move_points, MOVE_POINTS);
+            g.end_by_player(&second).unwrap();
+        }
+        assert!(g.wizards[1].chilled);
+        g.end_by_player(&first).unwrap();
+        assert_eq!(g.move_points, MOVE_POINTS - 1);
+        assert!(!g.wizards[1].chilled);
+        g.end_by_player(&second).unwrap();
+        g.end_by_player(&first).unwrap();
+        assert_eq!(g.move_points, MOVE_POINTS);
+    }
+
+    #[test]
+    fn the_last_wizard_standing_wins() {
+        let rng = &mut StdRng::seed_from_u64(17);
+        let mut g = Game::default();
+        g.start(&keys(3), rng).unwrap();
+        let order: Vec<String> = g.wizards.iter().map(|w| w.key.clone()).collect();
+        for i in 0..g.wizards.len() {
+            g.wizards[i].x = 3;
+            g.wizards[i].y = 3 + (i as i32) + 1;
+        }
+        g.wizards[2].hp = 0;
+        while g.phase == Phase::Playing {
+            let me = g.current().unwrap().to_string();
+            let foe = order
+                .iter()
+                .find(|k| **k != me && g.wizards.iter().any(|w| &w.key == *k && w.hp > 0))
+                .unwrap()
+                .clone();
+            let mi = g.wizards.iter().position(|w| w.key == me).unwrap();
+            let fi = g.wizards.iter().position(|w| w.key == foe).unwrap();
+            g.wizards[fi].x = g.wizards[mi].x + 1;
+            g.wizards[fi].y = g.wizards[mi].y;
+            g.attack(&me, &foe, Spell::Fireball, rng).unwrap();
+            if g.phase == Phase::Playing {
+                g.end_by_player(&me).unwrap();
+            }
+        }
+        let standing: Vec<_> = g.wizards.iter().filter(|w| w.hp > 0).collect();
+        assert_eq!(standing.len(), 1);
+        assert_eq!(g.state()["winner"], json!(standing[0].key));
+    }
+
+    #[test]
+    fn leaving_or_stalling_moves_the_game_on() {
+        let rng = &mut StdRng::seed_from_u64(19);
+        let mut g = Game::default();
+        g.start(&keys(3), rng).unwrap();
+        let order: Vec<String> = g.wizards.iter().map(|w| w.key.clone()).collect();
+        g.skip();
+        assert_eq!(g.current(), Some(order[1].as_str()));
+        g.forfeit(&order[1]);
+        assert_eq!(g.current(), Some(order[2].as_str()));
+        g.forfeit(&order[0]);
+        assert_eq!(g.phase, Phase::Over);
+        assert_eq!(g.state()["winner"], json!(order[2]));
+    }
+}

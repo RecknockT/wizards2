@@ -1,0 +1,13 @@
+[package]
+name = "wizards2"
+version = "0.6.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+discordia-bot = { git = "https://github.com/ssotomayor/discordia.git", rev = "3d11d8c5fbb071f226b57f08e4195314a77c9845" }
+hex = "0.4"
+rand = "0.8"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
