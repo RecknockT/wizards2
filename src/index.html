@@ -91,8 +91,8 @@
   let hover = null;
   let selectedSpell = 'fireball';
   const spells = {
-    fireball: { name: 'Fireball', range: 4, odds: '50% hit, 8–11 damage', color: '#ff8a3d' },
-    freeze: { name: 'Freeze', range: 3, odds: '60% hit, 5–7 damage', color: '#8fe5ff' },
+    fireball: { name: 'Fireball', range: 4, chance: 0.50, damage: '8–11 damage', color: '#ff8a3d' },
+    freeze: { name: 'Freeze', range: 3, chance: 0.60, damage: '5–7 damage', color: '#8fe5ff' },
   };
   const walking = new Map();
   const STEP_MS = 150;
@@ -462,10 +462,13 @@
     controls.innerHTML = '';
     if (playing && myTurn) {
       const b = document.createElement('button');
+      const caster = state.wizards.find(w => w.key === me());
+      const bonus = caster?.accuracy_bonus || 0;
       if (!state.attack_used) {
         for (const [id, spell] of Object.entries(spells)) {
           const choice = document.createElement('button');
-          choice.textContent = spell.name + ' · Range ' + spell.range + ' · ' + spell.odds;
+          const hit = Math.min(100, Math.round(spell.chance * 100) + bonus);
+          choice.textContent = spell.name + ' · Range ' + spell.range + ' · ' + hit + '% hit, ' + spell.damage;
           choice.className = id + (selectedSpell === id ? ' primary' : '');
           choice.setAttribute('aria-pressed', selectedSpell === id);
           choice.disabled = waiting;
@@ -489,7 +492,7 @@
       b.onclick = () => { waiting = true; render(); send({ t: 'end' }).catch(() => { waiting = false; render(); }); };
       controls.appendChild(b);
       controls.insertAdjacentHTML('beforeend',
-        '<span>Moves: ' + state.move_points + ' &nbsp;|&nbsp; Spell: ' + (state.attack_used ? 'used' : 'ready') + '</span>');
+        '<span>Moves: ' + state.move_points + ' &nbsp;|&nbsp; Spell: ' + (state.attack_used ? 'used' : 'ready') + ' &nbsp;|&nbsp; Accuracy: +' + bonus + '%</span>');
     }
 
     updateHint();

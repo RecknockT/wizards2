@@ -22,14 +22,14 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 7;
+const VERSION: u64 = 8;
 const BUNDLE: &str = include_str!("index.html");
 const TURN_LIMIT: Duration = Duration::from_secs(60);
 
 fn manifest() -> AppManifest {
     AppManifest {
         name: "Wizards 2".into(),
-        description: "A turn-based arena: roll initiative, then move up to 3 steps and cast Fireball, Freeze, or Shield once per turn until one stands.".into(),
+        description: "A turn-based arena: roll initiative, then move up to 3 steps and cast Fireball, Freeze, or Shield once per turn - each spell cast raises that wizard's accuracy by 1% - until one stands.".into(),
         icon: "ðŸ§™".into(),
         version: VERSION,
         permissions: Vec::new(),

@@ -26,12 +26,19 @@ impl Spell {
         }
     }
 
-    fn roll(self, rng: &mut impl Rng) -> (&'static str, i32) {
-        let (name, chance, damage) = match self {
-            Self::Fireball => ("fireball", 0.5, 8..=11),
-            Self::Freeze => ("freeze", 0.6, 5..=7),
+    fn base_chance(self) -> f64 {
+        match self {
+            Self::Fireball => 0.5,
+            Self::Freeze => 0.6,
+        }
+    }
+
+    fn roll(self, rng: &mut impl Rng, chance: f64) -> (&'static str, i32) {
+        let (name, damage) = match self {
+            Self::Fireball => ("fireball", 8..=11),
+            Self::Freeze => ("freeze", 5..=7),
         };
-        (name, if rng.gen_bool(chance) { rng.gen_range(damage) } else { 0 })
+        (name, if rng.gen_bool(chance.clamp(0.0, 1.0)) { rng.gen_range(damage) } else { 0 })
     }
 }
 pub const MAP_SIZE: usize = 11;
@@ -255,6 +262,7 @@ pub struct Wizard {
     pub initiative: u8,
     pub x: i32,
     pub y: i32,
+    pub accuracy_bonus: u8,
     chilled: bool,
     shielded: bool,
 }
@@ -317,6 +325,7 @@ impl Game {
                 initiative,
                 x: SPAWNS[i].0,
                 y: SPAWNS[i].1,
+                accuracy_bonus: 0,
                 chilled: false,
                 shielded: false,
             })
@@ -451,7 +460,10 @@ impl Game {
             return Err("already attacked this turn".into());
         }
         self.attack_used = true;
-        let (name, rolled_damage) = spell.roll(rng);
+        let caster_accuracy = self.wizards[i].accuracy_bonus;
+        let chance = spell.base_chance() + caster_accuracy as f64 / 100.0;
+        let (name, rolled_damage) = spell.roll(rng, chance);
+        self.wizards[i].accuracy_bonus = (caster_accuracy + 1).min(100);
         let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
         let damage = if blocked { 0 } else { rolled_damage };
         let chilled = spell == Spell::Freeze && damage > 0 && self.wizards[t].hp > damage;
@@ -588,7 +600,7 @@ impl Game {
             "arena": self.map.name, "map": self.map.to_json(),
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
-                "x": w.x, "y": w.y, "chilled": w.chilled, "shielded": w.shielded,
+                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "shielded": w.shielded,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
             "move_points": self.move_points,
@@ -817,6 +829,24 @@ mod tests {
         let standing: Vec<_> = g.wizards.iter().filter(|w| w.hp > 0).collect();
         assert_eq!(standing.len(), 1);
         assert_eq!(g.state()["winner"], json!(standing[0].key));
+    }
+
+    #[test]
+    fn each_cast_raises_accuracy_by_one_point() {
+        let rng = &mut StdRng::seed_from_u64(23);
+        let mut g = Game::default();
+        g.start(&keys(2), rng).unwrap();
+        let (first, second) = (g.wizards[0].key.clone(), g.wizards[1].key.clone());
+        (g.wizards[0].x, g.wizards[0].y) = (3, 3);
+        (g.wizards[1].x, g.wizards[1].y) = (5, 3);
+        assert_eq!(g.wizards[0].accuracy_bonus, 0);
+        g.attack(&first, &second, Spell::Freeze, rng).unwrap();
+        assert_eq!(g.wizards[0].accuracy_bonus, 1);
+        assert_eq!(g.state()["wizards"][0]["accuracy_bonus"], json!(1));
+        g.end_by_player(&first).unwrap();
+        g.end_by_player(&second).unwrap();
+        g.attack(&first, &second, Spell::Freeze, rng).unwrap();
+        assert_eq!(g.wizards[0].accuracy_bonus, 2);
     }
 
     #[test]
