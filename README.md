@@ -1,6 +1,6 @@
 # Wizards 2 for Discordia
 
-A turn-based isometric arena for 2 to 4 players. It features four 11×11 maps, animated movement, Fireball, Freeze, and a shield that blocks the next spell that hits.
+A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 battlefield from one of four templates, with randomized obstacles and three elevation levels. Wizards face the direction they move, and each turn lasts 30 seconds. Cast Fireball, Freeze, or a shield that blocks the next spell that hits.
 
 ## Run the bot
 
