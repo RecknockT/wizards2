@@ -16,15 +16,14 @@ use discordia_bot::protocol::{
     ServerMessage,
 };
 use discordia_bot::{Bot, BotIdentity};
-use game::{Game, Phase};
+use game::Game;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 10;
+const VERSION: u64 = 15;
 const BUNDLE: &str = include_str!("index.html");
-const TURN_LIMIT: Duration = Duration::from_secs(60);
 
 fn manifest() -> AppManifest {
     AppManifest {
@@ -72,7 +71,6 @@ struct Table {
     channel_id: Id,
     game: Game,
     players: Vec<String>,
-    turn_started: Instant,
 }
 
 #[tokio::main]
@@ -106,7 +104,7 @@ async fn run(server: &str, id: &BotIdentity) -> Result<(), Box<dyn std::error::E
     bot.register_manifest(id, &manifest()).await?;
     eprintln!("connected to {server}");
     let mut tables: HashMap<Id, Table> = HashMap::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
             event = bot.next_event() => match event {
@@ -129,17 +127,11 @@ async fn run(server: &str, id: &BotIdentity) -> Result<(), Box<dyn std::error::E
                 Some(_) => {}
             },
             _ = tick.tick() => {
-                let stalled: Vec<Id> = tables
-                    .iter()
-                    .filter(|(_, t)| t.game.phase == Phase::Playing && t.turn_started.elapsed() >= TURN_LIMIT)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for instance_id in stalled {
-                    if let Some(t) = tables.get_mut(&instance_id) {
-                        t.game.skip();
-                        t.turn_started = Instant::now();
+                let now = Instant::now();
+                for (&instance_id, table) in &mut tables {
+                    if table.game.expire_turn(now) {
+                        bot.activity_send(instance_id, None, &table.game.state().to_string()).await?;
                     }
-                    broadcast(&mut bot, &tables, instance_id).await?;
                 }
             }
         }
@@ -166,9 +158,7 @@ fn sync(
             channel_id,
             game: Game::default(),
             players: Vec::new(),
-            turn_started: Instant::now(),
         });
-        let before = table.game.current().map(str::to_string);
         let gone: Vec<String> = table
             .game
             .wizards
@@ -179,9 +169,7 @@ fn sync(
         for key in gone {
             table.game.forfeit(&key);
         }
-        if table.game.current().map(str::to_string) != before {
-            table.turn_started = Instant::now();
-        }
+
         table.players = players;
         changed.push(instance.id);
     }
@@ -198,6 +186,9 @@ async fn act(
     let Some(table) = tables.get_mut(&instance_id) else {
         return Ok(());
     };
+    if table.game.expire_turn(Instant::now()) {
+        return broadcast(bot, tables, instance_id).await;
+    }
     let msg: Value = serde_json::from_str(data).unwrap_or(Value::Null);
     let mut rng = rand::thread_rng();
     let outcome = match msg["t"].as_str() {
@@ -220,10 +211,7 @@ async fn act(
         _ => return Ok(()),
     };
     match outcome {
-        Ok(()) => {
-            table.turn_started = Instant::now();
-            broadcast(bot, tables, instance_id).await
-        }
+        Ok(()) => broadcast(bot, tables, instance_id).await,
         Err(message) => {
             let reply = json!({ "t": "error", "message": message }).to_string();
             bot.activity_send(instance_id, Some(from), &reply).await?;

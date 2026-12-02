@@ -1,9 +1,12 @@
-use rand::Rng;
+use std::time::{Duration, Instant};
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 
 pub const MAX_HP: i32 = 24;
 pub const MAX_PLAYERS: usize = 4;
 pub const MOVE_POINTS: i32 = 3;
+const TURN_LIMIT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Spell {
     Fireball,
@@ -66,12 +69,19 @@ pub struct Map {
     pub width: usize,
     pub height: usize,
     pub grid: Vec<Vec<Tile>>,
+    elevations: Vec<Vec<u8>>,
     name: &'static str,
 }
 
 impl Map {
     pub fn new(width: usize, height: usize) -> Self {
-        Map { width, height, grid: vec![vec![Tile::Grass; width]; height], name: "" }
+        Map {
+            width,
+            height,
+            grid: vec![vec![Tile::Grass; width]; height],
+            elevations: vec![vec![0; width]; height],
+            name: "",
+        }
     }
 
     pub fn in_bounds(&self, x: i32, y: i32) -> bool {
@@ -90,6 +100,12 @@ impl Map {
             Some(Tile::Wall) | Some(Tile::Water) | Some(Tile::Tree) | None => false,
             Some(_) => true,
         }
+    }
+
+    fn can_step(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        self.walkable(to.0, to.1)
+            && self.elevations[from.1 as usize][from.0 as usize]
+                .abs_diff(self.elevations[to.1 as usize][to.0 as usize]) <= 1
     }
 
     pub fn neighbors(&self, x: i32, y: i32) -> impl Iterator<Item = (i32, i32)> {
@@ -112,7 +128,7 @@ impl Map {
                 continue;
             }
             for (nx, ny) in self.neighbors(x, y) {
-                if !self.walkable(nx, ny) || is_blocked(nx, ny) {
+                if !self.can_step((x, y), (nx, ny)) || is_blocked(nx, ny) {
                     continue;
                 }
                 if cost.get(&(nx, ny)).is_some_and(|&existing| existing <= c + 1) {
@@ -127,7 +143,64 @@ impl Map {
     }
 
     pub fn generate(rng: &mut impl Rng) -> Self {
-        Self::arena(rng.gen_range(0..4))
+        Self::from_seed(rng.next_u64())
+    }
+
+    fn from_seed(seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut map = Self::arena(rng.gen_range(0..4));
+        for _ in 0..rng.gen_range(0..4) {
+            let old = map.clone();
+            for y in 0..MAP_SIZE {
+                for x in 0..MAP_SIZE {
+                    map.grid[y][x] = old.grid[MAP_SIZE - 1 - x][y];
+                    map.elevations[y][x] = old.elevations[MAP_SIZE - 1 - x][y];
+                }
+            }
+        }
+
+        // Keep the template's crossings and give opposite sides the same changes.
+        for _ in 0..12 {
+            let x = rng.gen_range(1..MAP_SIZE - 1);
+            let y = rng.gen_range(1..MAP_SIZE - 1);
+            let opposite = (MAP_SIZE - 1 - x, MAP_SIZE - 1 - y);
+            let pair = [(x, y), opposite];
+            if pair.iter().any(|&(x, y)| {
+                SPAWNS.contains(&(x as i32, y as i32))
+                    || (x, y) == (MAP_SIZE / 2, MAP_SIZE / 2)
+                    || map.grid[y][x] != Tile::Grass
+            }) {
+                continue;
+            }
+            let (tile, elevation) = match rng.gen_range(0..5) {
+                0 => (Tile::Tree, None),
+                1 => (Tile::Water, Some(0)),
+                2 => (Tile::Wall, None),
+                3 => (Tile::Grass, Some(1)),
+                _ => (Tile::Grass, Some(0)),
+            };
+            let mut candidate = map.clone();
+            for (x, y) in pair {
+                candidate.grid[y][x] = tile;
+                if let Some(level) = elevation {
+                    candidate.elevations[y][x] = level;
+                }
+            }
+            if candidate.all_walkable_tiles_connected() {
+                map = candidate;
+            }
+        }
+        map
+    }
+
+    fn all_walkable_tiles_connected(&self) -> bool {
+        let (x, y) = SPAWNS[0];
+        let reachable = self.reachable(x, y, (self.width * self.height) as i32, &|_, _| false);
+        (0..self.height as i32).all(|y1| {
+            (0..self.width as i32).all(|x1| {
+                (x1, y1) == (x, y) || !self.walkable(x1, y1) || reachable.contains_key(&(x1, y1))
+            })
+        })
     }
 
     fn arena(index: usize) -> Self {
@@ -196,6 +269,21 @@ impl Map {
                     b'p' => Tile::Path,
                     _ => Tile::Grass,
                 };
+            }
+        }
+        let terraces: [&[(usize, usize, usize, usize, u8)]; 4] = [
+            &[(2, 7, 4, 9, 1), (2, 8, 3, 9, 2), (6, 1, 8, 3, 1), (7, 1, 8, 2, 2)],
+            &[(2, 2, 3, 4, 1), (2, 3, 2, 4, 2), (7, 6, 8, 8, 1), (8, 6, 8, 7, 2)],
+            &[(1, 3, 3, 6, 1), (1, 4, 2, 5, 2), (7, 4, 9, 7, 1), (8, 5, 9, 6, 2)],
+            &[(1, 2, 3, 8, 1), (2, 3, 3, 7, 2), (7, 2, 9, 8, 1), (7, 3, 8, 7, 2)],
+        ];
+        for &(left, top, right, bottom, level) in terraces[index] {
+            for y in top..=bottom {
+                for x in left..=right {
+                    if map.grid[y][x] != Tile::Water {
+                        map.elevations[y][x] = level;
+                    }
+                }
             }
         }
         map
@@ -276,6 +364,7 @@ pub struct Game {
     /// In turn order, highest initiative first.
     pub wizards: Vec<Wizard>,
     turn: usize,
+    turn_deadline: Instant,
     move_points: i32,
     attack_used: bool,
     log: Vec<Value>,
@@ -292,6 +381,7 @@ impl Default for Game {
             map: Map::new(MAP_SIZE, MAP_SIZE),
             wizards: Vec::new(),
             turn: 0,
+            turn_deadline: Instant::now(),
             move_points: MOVE_POINTS,
             attack_used: false,
             log: Vec::new(),
@@ -331,6 +421,7 @@ impl Game {
             })
             .collect();
         self.turn = 0;
+        self.turn_deadline = Instant::now() + TURN_LIMIT;
         self.move_points = MOVE_POINTS;
         self.attack_used = false;
         self.log.clear();
@@ -424,7 +515,7 @@ impl Game {
         let mut path = vec![tile];
         for distance in (1..cost).rev() {
             tile = self.map.neighbors(tile.0, tile.1)
-                .find(|neighbor| reachable.get(neighbor) == Some(&distance))
+                .find(|&neighbor| self.map.can_step(neighbor, tile) && reachable.get(&neighbor) == Some(&distance))
                 .expect("every reachable tile has a predecessor");
             path.push(tile);
         }
@@ -513,13 +604,17 @@ impl Game {
         }
         self.last = None;
         let key = who.unwrap_or(self.wizards[self.turn].key.as_str());
-        self.note(json!({ "k": "end", "who": key }));
+        self.note(json!({ "k": if who.is_some() { "end" } else { "skip" }, "who": key }));
         self.advance_turn();
         self.seq += 1;
     }
 
-    pub fn skip(&mut self) {
+    pub fn expire_turn(&mut self, now: Instant) -> bool {
+        if self.phase != Phase::Playing || now < self.turn_deadline {
+            return false;
+        }
         self.end_turn(None);
+        true
     }
 
     pub fn end_by_player(&mut self, by: &str) -> Result<(), String> {
@@ -551,6 +646,7 @@ impl Game {
     }
 
     fn advance_turn(&mut self) {
+        self.turn_deadline = Instant::now() + TURN_LIMIT;
         self.move_points = MOVE_POINTS;
         self.attack_used = false;
         let n = self.wizards.len();
@@ -598,11 +694,14 @@ impl Game {
                 Phase::Over => "over",
             },
             "arena": self.map.name, "map": self.map.to_json(),
+            "elevations": self.map.elevations,
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
                 "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "shielded": w.shielded,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
+            "turn_remaining_ms": (self.phase == Phase::Playing)
+                .then(|| self.turn_deadline.saturating_duration_since(Instant::now()).as_millis()),
             "move_points": self.move_points,
             "attack_used": self.attack_used,
             "reachable": self.reachable().iter().map(|((x, y), &c)| json!([x, y, c])).collect::<Vec<_>>(),
@@ -617,8 +716,6 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
-    use rand::SeedableRng;
 
     fn keys(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("w{i}")).collect()
@@ -663,6 +760,7 @@ mod tests {
         let rng = &mut StdRng::seed_from_u64(7);
         let mut g = Game::default();
         g.start(&keys(2), rng).unwrap();
+        g.map = Map::arena(0);
         let (first, second) = (g.wizards[0].key.clone(), g.wizards[1].key.clone());
         assert!(g.step(&second, 3, 2).is_err());
         assert!(g.attack(&second, &first, Spell::Freeze, rng).is_err());
@@ -677,6 +775,7 @@ mod tests {
         let rng = &mut StdRng::seed_from_u64(11);
         let mut g = Game::default();
         g.start(&keys(4), rng).unwrap();
+        g.map = Map::arena(0);
         let active = g.current().unwrap().to_string();
         let i = g.wizards.iter().position(|w| w.key == active).unwrap();
         let (sx, sy) = (g.wizards[i].x, g.wizards[i].y);
@@ -741,6 +840,32 @@ mod tests {
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert!(g.wizards[0].hp < MAX_HP);
         assert!(g.wizards[0].chilled);
+    }
+
+    #[test]
+    fn routes_use_steps_and_cannot_cross_cliffs() {
+        let mut map = Map::new(3, 2);
+        map.elevations = vec![vec![0, 2, 2], vec![0, 1, 2]];
+        assert!(!map.can_step((0, 0), (1, 0)));
+        assert!(!map.can_step((1, 0), (0, 0)));
+        let reachable = map.reachable(0, 0, 4, &|_, _| false);
+        assert_eq!(reachable.get(&(1, 0)), Some(&3));
+        assert_eq!(reachable.get(&(1, 1)), Some(&2));
+    }
+
+    #[test]
+    fn random_arena_seeds_are_reproducible_and_keep_the_board_connected() {
+        let mut layouts = std::collections::HashSet::new();
+        for seed in 0..64 {
+            let map = Map::from_seed(seed);
+            let repeat = Map::from_seed(seed);
+            assert_eq!(map.grid, repeat.grid);
+            assert_eq!(map.elevations, repeat.elevations);
+            assert!(map.all_walkable_tiles_connected(), "seed {seed} in {}", map.name);
+            assert!(SPAWNS.into_iter().all(|(x, y)| map.walkable(x, y)));
+            layouts.insert((map.to_json(), map.elevations));
+        }
+        assert!(layouts.len() > 48);
     }
 
     #[test]
@@ -850,12 +975,30 @@ mod tests {
     }
 
     #[test]
+    fn turn_deadline_does_not_extend_after_actions() {
+        let mut rng = StdRng::seed_from_u64(33);
+        let mut g = Game::default();
+        g.start(&keys(2), &mut rng).unwrap();
+        let player = g.current().unwrap().to_owned();
+        let deadline = g.turn_deadline;
+        let remaining = g.state()["turn_remaining_ms"].as_u64().unwrap();
+        assert!((29_000..=30_000).contains(&remaining));
+        g.shield(&player).unwrap();
+        assert_eq!(g.turn_deadline, deadline);
+        assert!(!g.expire_turn(deadline - Duration::from_millis(1)));
+        assert!(g.expire_turn(deadline));
+        assert_ne!(g.current(), Some(player.as_str()));
+        assert_eq!(g.state()["log"].as_array().unwrap().last().unwrap()["k"], "skip");
+        assert!((29_000..=30_000).contains(&g.state()["turn_remaining_ms"].as_u64().unwrap()));
+    }
+
+    #[test]
     fn leaving_or_stalling_moves_the_game_on() {
         let rng = &mut StdRng::seed_from_u64(19);
         let mut g = Game::default();
         g.start(&keys(3), rng).unwrap();
         let order: Vec<String> = g.wizards.iter().map(|w| w.key.clone()).collect();
-        g.skip();
+        assert!(g.expire_turn(g.turn_deadline));
         assert_eq!(g.current(), Some(order[1].as_str()));
         g.forfeit(&order[1]);
         assert_eq!(g.current(), Some(order[2].as_str()));
