@@ -96,6 +96,8 @@
   const LEVEL_RISE = 15;
   let turnEndsAt = null;
   let selectedSpell = 'fireball';
+  let terrainMode = false;
+  let tileEffects = new Map();
   const spells = {
     fireball: { name: 'Fireball', range: 4, chance: 0.50, damage: '8–11 damage', color: '#ff8a3d' },
     freeze: { name: 'Freeze', range: 3, chance: 0.60, damage: '5–7 damage', color: '#8fe5ff' },
@@ -211,7 +213,26 @@
       return;
     }
 
-    drawTileSurface(sx, sy, tile === 't' ? 'g' : tile, variant);
+    drawTileSurface(sx, sy, tile === 't' ? 'g' : tile === 'i' ? 'w' : tile, variant);
+    const effect = tileEffects.get(x + ',' + y);
+    if (effect?.kind === 'ice') {
+      fillDiamond(sx, sy, effect.turns ? '#96dfffac' : '#c9f4ff88');
+      strokeDiamond(sx, sy, '#c6f4ff', 2);
+      trace({ sx: sx - 17, sy }, { sx: sx + 8, sy: sy - 12 }, '#e4fbff9c');
+      trace({ sx: sx - 17, sy }, { sx: sx + 19, sy: sy + 9 }, '#e4fbff9c');
+    } else if (effect?.kind === 'fire') {
+      fillDiamond(sx, sy, '#7d2a19b5');
+      strokeDiamond(sx, sy, '#ff9c53', 2);
+      for (let i = 0; i < 5; i++) {
+        const flicker = Math.floor(t / 90 + x + y + i * 3) % 5;
+        const px = sx - 20 + i * 9;
+        const py = sy + 6 - (i % 2) * 6;
+        ctx.fillStyle = '#e96732';
+        ctx.fillRect(px, py - 9 - flicker, 7, 9 + flicker);
+        ctx.fillStyle = '#ffd66c';
+        ctx.fillRect(px + 2, py - 5 - flicker, 3, 5 + flicker);
+      }
+    }
     strokeDiamond(sx, sy, tile === 'w' ? '#70a9a875' : '#172d213d', 1);
     if (tile === 'w') {
       const offset = Math.floor(Math.sin(t * 0.002 + (x + y) * 0.9) * 3) * 2;
@@ -295,6 +316,10 @@
     return tile && state.wizards.find(w => w.hp > 0 && w.key !== me() && w.x === tile.x && w.y === tile.y);
   }
 
+  function canCastTerrain(tile) {
+    return tile && state.terrain_targets?.[selectedSpell]?.some(([x, y]) => x === tile.x && y === tile.y);
+  }
+
   function targetReason(foe) {
     if (!foe || state.attack_used) return 'spell already used';
     const target = state.targets?.find(target => target.key === foe.key);
@@ -346,7 +371,7 @@
     const mapRows = state && state.map ? state.map : [];
     for (const { x, y, kind, edge } of mapTiles) drawTile(x, y, kind, t, edge);
 
-    if (playing && state.turn === me() && state.reachable) {
+    if (playing && state.turn === me() && !terrainMode && state.reachable) {
       const myTurn = state.turn === me();
       const phase = t * 0.004;
       for (const [x, y] of state.reachable.map(r => [r[0], r[1]])) {
@@ -365,7 +390,15 @@
     }
 
     // Attackable foes: red pulse on their tile.
-    if (playing && state.turn === me() && !state.attack_used) {
+    if (playing && state.turn === me() && terrainMode && !state.attack_used) {
+      for (const [x, y] of state.terrain_targets?.[selectedSpell] || []) {
+        const { sx, sy } = toScreen(x, y);
+        const hovered = hover?.x === x && hover?.y === y;
+        if (hovered) fillDiamond(sx, sy, spells[selectedSpell].color + '55');
+        strokeDiamond(sx, sy, spells[selectedSpell].color, hovered ? 4 : 2);
+      }
+    }
+    if (playing && state.turn === me() && !terrainMode && !state.attack_used) {
       const phase = t * 0.005;
       const caster = state.wizards.find(w => w.key === me());
       const spell = spells[selectedSpell];
@@ -431,7 +464,7 @@
       if (age >= 0 && age < 1) {
         action = pose.action;
         frame = Math.floor(age * 4);
-      } else if (walk && !dead) {
+      } else if (walk) {
         action = 'walk';
         frame = Math.floor(Math.max(0, t - walk.start) / (STEP_MS / 4)) % 4;
       } else if (dead && pose?.action === 'fall' && age < 0) {
@@ -565,6 +598,13 @@
           choice.onclick = () => { selectedSpell = id; render(); };
           controls.appendChild(choice);
         }
+        const terrain = document.createElement('button');
+        terrain.textContent = terrainMode ? 'Cancel terrain cast' : 'Cast on terrain';
+        terrain.className = terrainMode ? 'primary' : '';
+        terrain.setAttribute('aria-pressed', terrainMode);
+        terrain.disabled = waiting;
+        terrain.onclick = () => { terrainMode = !terrainMode; render(); };
+        controls.appendChild(terrain);
         const shield = document.createElement('button');
         shield.className = 'shield';
         const shieldActive = state.wizards.some(w => w.key === me() && w.shielded);
@@ -601,7 +641,11 @@
       case 'start': return 'Game starts - ' + l.count + ' wizards in the arena';
       case 'init': return 'Initiative: ' + nameOf(l.who) + ' rolls ' + l.roll;
       case 'tie': return 'A tie! ' + l.who.map(nameOf).join(' and ') + ' roll again';
-      case 'move': return nameOf(l.who) + ' moves (' + l.x + ',' + l.y + '), cost ' + l.cost;
+      case 'move': {
+        const damage = (l.burns || []).reduce((sum, burn) => sum + burn.damage, 0);
+        return nameOf(l.who) + ' moves (' + l.x + ',' + l.y + '), cost ' + l.cost + (damage ? ' · takes ' + damage + ' burn damage' : '');
+      }
+      case 'terrain': return nameOf(l.by) + (l.spell === 'freeze' ? ' freezes a water tile' : ' sets a tile on fire');
       case 'shield': return nameOf(l.who) + ' casts Shield';
       case 'attack':
         if (l.blocked) return nameOf(l.target) + ' blocks ' + spells[l.spell].name + ' with Shield';
@@ -628,6 +672,11 @@
       $('hint').textContent = 'Waiting for ' + nameOf(state.turn) + '…';
       return;
     }
+    if (terrainMode) {
+      const target = selectedSpell === 'freeze' ? 'Freeze water for one round' : 'Ignite ground for one round · 3 damage on entry';
+      $('hint').textContent = canCastTerrain(hover) ? target + ' · click to cast' : target + ' · choose an outlined tile';
+      return;
+    }
     const foe = foeAt(hover);
     const path = routeTo(hover);
     if (foe) {
@@ -635,7 +684,8 @@
       $('hint').textContent = spells[selectedSpell].name + ' → ' + nameOf(foe.key) + ' · ' + (reason || 'click to cast');
     } else if (path.length) {
       const level = elevationAt(hover.x, hover.y);
-      $('hint').textContent = path.length + ' move cost · ' + (state.move_points - path.length) + ' left after moving · Elevation ' + level;
+      const burn = path.filter(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'fire').length * 3;
+      $('hint').textContent = path.length + ' move cost · ' + (state.move_points - path.length) + ' left after moving · Elevation ' + level + (burn ? ' · ' + burn + ' burn damage' : '');
     } else {
       $('hint').textContent = state.attack_used ? 'Choose a reachable tile.' : 'Fireball can be blocked by cover. Freeze costs the target 1 move next turn.';
     }
@@ -646,7 +696,8 @@
     let cursor = 'default';
     if (state?.phase === 'playing' && state.turn === me() && !waiting) {
       const foe = foeAt(hover);
-      if (foe && !targetReason(foe)) cursor = 'crosshair';
+      if (terrainMode) cursor = canCastTerrain(hover) ? 'crosshair' : 'default';
+      else if (foe && !targetReason(foe)) cursor = 'crosshair';
       else if (routeTo(hover).length) cursor = 'pointer';
     }
     canvas.style.cursor = cursor;
@@ -662,6 +713,13 @@
     if (!state || state.phase !== 'playing' || state.turn !== me() || waiting) return;
     const tile = canvasTile(ev);
     if (!tile) return;
+    if (terrainMode) {
+      if (canCastTerrain(tile)) {
+        waiting = true; render();
+        send({ t: 'terrain', x: tile.x, y: tile.y, spell: selectedSpell }).catch(() => { waiting = false; render(); });
+      }
+      return;
+    }
     const foe = foeAt(tile);
     if (foe && !targetReason(foe)) {
       waiting = true; render();
@@ -682,6 +740,20 @@
       const start = Math.max(now, route.at(-1)?.end ?? now);
       route.push({ path: last.path, start, end: start + (last.path.length - 1) * STEP_MS });
       walking.set(last.who, route);
+      for (const burn of last.burns || []) {
+        floaters.push({ x: burn.x, y: burn.y, text: '-' + burn.damage, color: '#ff9c53', born: start + burn.step * STEP_MS });
+      }
+      if (state.wizards.find(w => w.key === last.who)?.hp === 0) {
+        poses.set(last.who, { action: 'fall', born: route.at(-1).end, duration: 440, color: '#ff9c53' });
+      }
+    } else if (last.k === 'terrain') {
+      const caster = state.wizards.find(w => w.key === last.by);
+      if (!caster) return;
+      const color = spells[last.spell].color;
+      const duration = last.spell === 'fireball' ? 360 : 520;
+      poses.set(caster.key, { action: 'cast', born: now, duration, color });
+      if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, last.x, last.y));
+      casts.push({ spell: last.spell, color, born: now, duration, from: toScreen(caster.x, caster.y), to: toScreen(last.x, last.y) });
     } else if (last.k === 'shield') {
       const w = state.wizards.find(z => z.key === last.who);
       if (w) poses.set(w.key, { action: 'shield', born: now, duration: 480, color: SHIELD_COLOR });
@@ -722,7 +794,9 @@
         casts = [];
         floaters = [];
       }
+      if (d.turn !== state?.turn || d.attack_used) terrainMode = false;
       state = d;
+      tileEffects = new Map((d.terrain || []).map(e => [e.x + ',' + e.y, e]));
       mapTiles = d.map.flatMap((row, y) => Array.from(row, (kind, x) => ({
         x, y, kind, edge: x === 0 || y === 0 || x === row.length - 1 || y === d.map.length - 1,
       }))).sort((a, b) => a.x + a.y - b.x - b.y);

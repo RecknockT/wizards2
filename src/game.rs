@@ -7,7 +7,8 @@ pub const MAX_HP: i32 = 24;
 pub const MAX_PLAYERS: usize = 4;
 pub const MOVE_POINTS: i32 = 3;
 const TURN_LIMIT: Duration = Duration::from_secs(30);
-#[derive(Clone, Copy, PartialEq, Eq)]
+const BURN_DAMAGE: i32 = 3;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spell {
     Fireball,
     Freeze,
@@ -60,6 +61,7 @@ pub enum Tile {
     Grass,
     Path,
     Water,
+    Ice,
     Tree,
     Wall,
 }
@@ -327,6 +329,7 @@ impl Map {
                         Tile::Grass => 'g',
                         Tile::Path => 'p',
                         Tile::Water => 'w',
+                        Tile::Ice => 'i',
                         Tile::Tree => 't',
                         Tile::Wall => '#',
                     })
@@ -358,6 +361,14 @@ pub struct Wizard {
 /// One instance of the game. Every roll happens here, on the bot: a page that
 /// rolled for itself could pick its own numbers.
 #[derive(Debug)]
+struct TerrainEffect {
+    x: i32,
+    y: i32,
+    spell: Spell,
+    expires: u64,
+}
+
+#[derive(Debug)]
 pub struct Game {
     pub phase: Phase,
     pub map: Map,
@@ -365,6 +376,8 @@ pub struct Game {
     pub wizards: Vec<Wizard>,
     turn: usize,
     turn_deadline: Instant,
+    turn_serial: u64,
+    terrain: Vec<TerrainEffect>,
     move_points: i32,
     attack_used: bool,
     log: Vec<Value>,
@@ -382,6 +395,8 @@ impl Default for Game {
             wizards: Vec::new(),
             turn: 0,
             turn_deadline: Instant::now(),
+            turn_serial: 0,
+            terrain: Vec::new(),
             move_points: MOVE_POINTS,
             attack_used: false,
             log: Vec::new(),
@@ -405,6 +420,8 @@ impl Game {
             return Err(format!("a game needs 2 to {MAX_PLAYERS} players"));
         }
         self.map = Map::generate(rng);
+        self.turn_serial = 0;
+        self.terrain.clear();
         let rolls = self.roll_initiative(players, rng);
         self.wizards = rolls
             .into_iter()
@@ -475,12 +492,12 @@ impl Game {
         self.map.reachable(wiz.x, wiz.y, self.move_points, &|x, y| blocked.contains(&(x, y)))
     }
 
-    fn spell_obstacle(&self, caster: &Wizard, target: &Wizard, spell: Spell) -> Option<&'static str> {
-        let distance = (target.x - caster.x).abs() + (target.y - caster.y).abs();
+    fn spell_obstacle(&self, caster: &Wizard, (x, y): (i32, i32), spell: Spell) -> Option<&'static str> {
+        let distance = (x - caster.x).abs() + (y - caster.y).abs();
         if distance > spell.range() {
             return Some("out of range");
         }
-        if spell == Spell::Fireball && !self.map.clear_shot((caster.x, caster.y), (target.x, target.y)) {
+        if spell == Spell::Fireball && !self.map.clear_shot((caster.x, caster.y), (x, y)) {
             return Some("blocked by cover");
         }
         None
@@ -495,10 +512,59 @@ impl Game {
             .filter(|w| w.hp > 0 && w.key != caster.key)
             .map(|w| json!({
                 "key": w.key,
-                "fireball": self.spell_obstacle(caster, w, Spell::Fireball),
-                "freeze": self.spell_obstacle(caster, w, Spell::Freeze),
+                "fireball": self.spell_obstacle(caster, (w.x, w.y), Spell::Fireball),
+                "freeze": self.spell_obstacle(caster, (w.x, w.y), Spell::Freeze),
             }))
             .collect()
+    }
+
+    fn terrain_obstacle(&self, x: i32, y: i32, spell: Spell) -> Option<&'static str> {
+        let tile = self.map.tile_at(x, y);
+        let allowed = match spell {
+            Spell::Fireball => matches!(tile, Some(Tile::Grass | Tile::Path)),
+            Spell::Freeze => tile == Some(Tile::Water),
+        };
+        if !allowed { return Some("that spell cannot affect this tile"); }
+        if self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y)) {
+            return Some("that tile is already affected");
+        }
+        if self.wizards.iter().any(|w| w.hp > 0 && (w.x, w.y) == (x, y)) {
+            return Some("that tile is occupied");
+        }
+        self.spell_obstacle(&self.wizards[self.turn], (x, y), spell)
+    }
+
+    pub fn cast_terrain(&mut self, by: &str, x: i32, y: i32, spell: Spell) -> Result<(), String> {
+        if self.current() != Some(by) { return Err("it isn't your turn".into()); }
+        if self.attack_used { return Err("already cast a spell this turn".into()); }
+        if let Some(reason) = self.terrain_obstacle(x, y, spell) { return Err(reason.into()); }
+
+        let name = match spell {
+            Spell::Freeze => {
+                self.map.grid[y as usize][x as usize] = Tile::Ice;
+                "freeze"
+            }
+            Spell::Fireball => "fireball",
+        };
+        self.terrain.push(TerrainEffect { x, y, spell, expires: self.turn_serial + self.wizards.len() as u64 });
+        self.attack_used = true;
+        self.seq += 1;
+        let action = json!({ "k": "terrain", "by": by, "spell": name, "x": x, "y": y });
+        self.note(action.clone());
+        self.last = Some(action);
+        Ok(())
+    }
+
+    fn expire_terrain(&mut self) {
+        self.terrain.retain(|effect| {
+            if effect.expires > self.turn_serial { return true; }
+            if effect.spell != Spell::Freeze { return false; }
+            if self.wizards.iter().any(|w| w.hp > 0 && (w.x, w.y) == (effect.x, effect.y)) {
+                return true;
+            }
+            self.map.grid[effect.y as usize][effect.x as usize] = Tile::Water;
+            false
+        });
     }
 
     pub fn step(&mut self, by: &str, x: i32, y: i32) -> Result<(), String> {
@@ -521,13 +587,31 @@ impl Game {
         }
         path.push(start);
         path.reverse();
-        self.wizards[i].x = x;
-        self.wizards[i].y = y;
-        self.move_points -= cost;
+        let mut burns = Vec::new();
+        let mut steps = 0;
+        for &(x, y) in path.iter().skip(1) {
+            self.wizards[i].x = x;
+            self.wizards[i].y = y;
+            steps += 1;
+            if self.terrain.iter().any(|effect| effect.spell == Spell::Fireball && (effect.x, effect.y) == (x, y)) {
+                let damage = BURN_DAMAGE.min(self.wizards[i].hp);
+                self.wizards[i].hp -= damage;
+                burns.push(json!({ "x": x, "y": y, "damage": damage, "step": steps }));
+                if self.wizards[i].hp == 0 { break; }
+            }
+        }
+        path.truncate(steps + 1);
+        self.move_points -= steps as i32;
+        self.expire_terrain();
         self.seq += 1;
-        let action = json!({ "k": "move", "who": by, "x": x, "y": y, "cost": cost, "path": path });
-        self.last = Some(action.clone());
-        self.note(action);
+        let (x, y) = *path.last().unwrap();
+        let action = json!({ "k": "move", "who": by, "x": x, "y": y, "cost": steps, "path": path, "burns": burns });
+        self.note(action.clone());
+        if self.wizards[i].hp == 0 {
+            self.note(json!({ "k": "down", "who": by }));
+            if !self.check_over() { self.advance_turn(); }
+        }
+        self.last = Some(action);
         Ok(())
     }
 
@@ -544,7 +628,7 @@ impl Game {
             .iter()
             .position(|w| w.key == target && w.hp > 0)
             .ok_or("that wizard isn't standing")?;
-        if let Some(reason) = self.spell_obstacle(&self.wizards[i], &self.wizards[t], spell) {
+        if let Some(reason) = self.spell_obstacle(&self.wizards[i], (self.wizards[t].x, self.wizards[t].y), spell) {
             return Err(reason.into());
         }
         if self.attack_used {
@@ -654,6 +738,8 @@ impl Game {
             let next = (self.turn + step) % n;
             if self.wizards[next].hp > 0 {
                 self.turn = next;
+                self.turn_serial += step as u64;
+                self.expire_terrain();
                 if std::mem::take(&mut self.wizards[next].chilled) {
                     self.move_points -= 1;
                 }
@@ -706,6 +792,18 @@ impl Game {
             "attack_used": self.attack_used,
             "reachable": self.reachable().iter().map(|((x, y), &c)| json!([x, y, c])).collect::<Vec<_>>(),
             "targets": self.targets(),
+            "terrain": self.terrain.iter().map(|effect| json!({
+                "x": effect.x, "y": effect.y,
+                "kind": if effect.spell == Spell::Freeze { "ice" } else { "fire" },
+                "turns": effect.expires.saturating_sub(self.turn_serial),
+            })).collect::<Vec<_>>(),
+            "terrain_targets": if self.phase == Phase::Playing && !self.attack_used {
+                [("fireball", Spell::Fireball), ("freeze", Spell::Freeze)].into_iter().map(|(name, spell)| {
+                    let tiles: Vec<_> = (0..self.map.height as i32).flat_map(|y| (0..self.map.width as i32).map(move |x| (x, y)))
+                        .filter(|&(x, y)| self.terrain_obstacle(x, y, spell).is_none()).collect();
+                    (name, tiles)
+                }).collect::<std::collections::HashMap<_, _>>()
+            } else { std::collections::HashMap::new() },
             "log": self.log,
             "last": self.last,
             "winner": self.winner,
@@ -840,6 +938,59 @@ mod tests {
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert!(g.wizards[0].hp < MAX_HP);
         assert!(g.wizards[0].chilled);
+    }
+
+    #[test]
+    fn frozen_water_opens_a_crossing_and_melts_after_it_is_vacated() {
+        let mut rng = StdRng::seed_from_u64(37);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        (game.wizards[0].x, game.wizards[0].y) = (2, 2);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 2);
+        game.map.grid[2][4] = Tile::Water;
+        assert!(!game.map.walkable(4, 2));
+        assert!(game.cast_terrain(&a, 4, 2, Spell::Fireball).is_err());
+        game.cast_terrain(&a, 4, 2, Spell::Freeze).unwrap();
+        assert!(game.map.walkable(4, 2));
+        assert!(game.shield(&a).is_err());
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 4, 2).unwrap();
+        game.end_by_player(&b).unwrap();
+        assert_eq!(game.map.tile_at(4, 2), Some(Tile::Ice));
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 5, 2).unwrap();
+        assert_eq!(game.map.tile_at(4, 2), Some(Tile::Water));
+    }
+
+    #[test]
+    fn fire_damages_on_each_entry_and_interrupts_a_lethal_path() {
+        let mut rng = StdRng::seed_from_u64(43);
+        let mut game = Game::default();
+        game.start(&keys(3), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        let c = game.wizards[2].key.clone();
+        (game.wizards[0].x, game.wizards[0].y) = (4, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (3, 4);
+        (game.wizards[2].x, game.wizards[2].y) = (8, 8);
+        game.cast_terrain(&a, 4, 4, Spell::Fireball).unwrap();
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 4, 4).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP - BURN_DAMAGE);
+        game.step(&b, 3, 4).unwrap();
+        game.wizards[1].hp = BURN_DAMAGE;
+        game.move_points = MOVE_POINTS;
+        game.step(&b, 5, 4).unwrap();
+        assert_eq!(game.wizards[1].hp, 0);
+        assert_eq!(game.wizards[1].x, 4);
+        assert_eq!(game.state()["last"]["path"], json!([[3, 4], [4, 4]]));
+        assert_eq!(game.current(), Some(c.as_str()));
+        game.end_by_player(&c).unwrap();
+        assert!(game.terrain.is_empty());
     }
 
     #[test]
