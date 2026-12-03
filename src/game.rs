@@ -661,10 +661,14 @@ impl Game {
         let damage = if blocked { 0 } else { rolled_damage };
         let chilled = spell == Spell::Freeze && damage > 0 && self.wizards[t].hp > damage;
         self.wizards[t].chilled |= chilled;
-        self.wizards[t].hp = (self.wizards[t].hp - damage).max(0);
+        let hp_before = self.wizards[t].hp;
+        self.wizards[t].hp = (hp_before - damage).max(0);
         self.seq += 1;
         let action = json!({
-            "k": "attack",
+            "k": "attack", "seq": self.seq,
+            "caster_pos": [self.wizards[i].x, self.wizards[i].y],
+            "target_pos": [self.wizards[t].x, self.wizards[t].y],
+            "hp_before": hp_before, "hp_after": self.wizards[t].hp, "caster_hp": self.wizards[i].hp,
             "by": by,
             "target": target,
             "damage": damage,
