@@ -105,6 +105,7 @@
 
   let info = null, state = null, waiting = false, seenSeq = -1, heardFromApp = false;
   let floaters = [], casts = [];
+  const pendingHealth = new Map();
   const poses = new Map();
   let hover = null;
   let mapTiles = [];
@@ -116,6 +117,7 @@
   let selectedSpell = 'fireball';
   let terrainMode = false;
   let tileEffects = new Map();
+  const terrainReveal = new Map();
   const spells = {
     fireball: { name: 'Fireball', range: 4, chance: 0.50, damage: '8–11 damage', color: '#ff8a3d' },
     freeze: { name: 'Freeze', range: 3, chance: 0.60, damage: '5–7 damage', color: '#8fe5ff' },
@@ -123,7 +125,7 @@
   };
   const walking = new Map();
   const directions = new Map();
-  const STEP_MS = 150;
+  const STEP_MS = 200;
   const SHIELD_COLOR = '#ffe69a';
   const $ = (id) => document.getElementById(id);
   const atmosphere = $('ambience');
@@ -497,7 +499,10 @@
     }
 
     drawTileSurface(sx, sy, tile === 't' ? 'g' : (tile === 'i' || tile === 'b') ? 'w' : tile, variant);
-    const effect = tileEffects.get(x + ',' + y);
+    const key = x + ',' + y;
+    const reveal = terrainReveal.get(key);
+    const effect = reveal !== undefined && t < reveal ? null : tileEffects.get(key);
+    if (reveal !== undefined && t >= reveal) terrainReveal.delete(key);
     if (effect?.kind === 'ice') {
       fillDiamond(sx, sy, effect.turns ? '#96dfffac' : '#c9f4ff88');
       strokeDiamond(sx, sy, '#c6f4ff', 2);
@@ -559,20 +564,91 @@
 
   // Each pose defines body height, stride, staff angle and body lean.
   const POSES = {
-    idle:   [[0, 0, 0, 0], [-1, 0, 0, 0], [-1, 0, -0.05, 0], [0, 0, 0.05, 0]],
-    walk:   [[0, -2, -0.1, 0.05], [-1, 0, 0, 0.1], [0, 2, 0.1, 0.05], [-1, 0, -0.05, 0]],
-    fireball: [[0, 0, -0.15, -0.06], [1, 1, -0.42, -0.13], [-2, 0, 0.53, 0.20], [0, 0, 0.13, 0.06]],
-    freeze:   [[0, 0, 0, 0], [-2, 0, -0.28, -0.05], [-2, 0, 0.22, 0.05], [1, 0, 0.12, 0]],
-    arcane_blade: [[1, 1, -0.3, -0.12], [2, 2, -0.45, -0.21], [-1, 2, 0.75, 0.27], [0, 0, 0.25, 0.09]],
-    shield: [[0, 0, -0.15, 0], [1, 1, -0.5, -0.1], [0, 1, -0.75, -0.05], [0, 0, -0.32, 0]],
-    hit:    [[0, 0, 0.05, 0], [1, 1, -0.35, -0.25], [1, 1, -0.18, -0.12], [0, 0, -0.05, 0]],
-    fall:   [[0, 0, -0.15, 0.23], [1, 1, -0.27, 0.58], [2, 1, -0.18, 1.04], [2, 0, 0, Math.PI / 2]],
+    idle: [
+      [0, 0, 0, 0], [-0.4, 0, -0.03, -0.01], [-0.8, 0, -0.05, -0.017],
+      [-1, 0, 0, -0.02], [-0.7, 0, 0.04, 0.01], [-0.3, 0, 0.05, 0.014],
+    ],
+    walk: [
+      [0, -3, -0.12, 0.04], [1, -2, -0.06, 0.06], [0, -1, 0.02, 0.08], [-1, 1, 0.07, 0.09],
+      [0, 3, 0.11, 0.07], [1, 2, 0.06, 0.05], [0, 1, -0.01, 0.03], [-1, -1, -0.08, 0.025],
+    ],
+    fireball: [[0, 0, -0.15, -0.06], [1, 1, -0.42, -0.13], [1, 1, -0.65, -0.17], [-2, 0, 0.53, 0.20], [-1, 0, 0.33, 0.13], [0, 0, 0.13, 0.06]],
+    freeze: [[0, 0, 0, 0], [-1, 0, -0.28, -0.05], [-3, 0, -0.47, -0.05], [-2, 0, 0.22, 0.05], [-1, 0, 0.20, 0.04], [1, 0, 0.12, 0]],
+    arcane_blade: [[0, 0, 0, -0.04], [1, 1, 0, -0.10], [2, 2, 0, -0.20], [-1, 2, 0, 0.22], [0, 2, 0, 0.13], [0, 0, 0, 0.04]],
+    shield: [[0, 0, -0.15, 0], [1, 1, -0.5, -0.1], [2, 1, -0.75, -0.12], [-1, 1, -0.34, 0.07], [0, 1, -0.18, 0.03], [0, 0, -0.09, 0]],
+    hit: [
+      [0, 0, 0.05, 0], [-1, 1, -0.28, -0.22], [1, 2, -0.35, -0.28],
+      [2, 1, -0.18, -0.12], [1, 0, 0.04, 0.06], [0, 0, -0.05, 0.012],
+    ],
+    fall: [
+      [0, 0, -0.15, 0.15], [1, 1, -0.24, 0.31], [2, 2, -0.27, 0.53], [3, 2, -0.21, 0.76],
+      [4, 1, -0.18, 1.03], [3, 1, -0.10, 1.25], [1, 0, 0.06, 1.46], [2, 0, 0, Math.PI / 2],
+    ],
   };
 
   function directionBetween(x0, y0, x1, y1) {
     const dx = x1 - x0, dy = y1 - y0;
     const tileStep = Math.abs(dx) >= Math.abs(dy) ? [Math.sign(dx), 0] : [0, Math.sign(dy)];
     return { back: tileStep[0] + tileStep[1] < 0, mirror: tileStep[0] - tileStep[1] < 0 };
+  }
+
+  const conjureSprites = {
+    fireball: ['....#....', '...##....', '..##+#...', '.##++##..', '.#++++#..', '..#++#...', '...##....'],
+    freeze: ['....+....', '...+#+...', '..+#++#..', '.+#++++#.', '..#++#+..', '...+#+...', '....+....'],
+
+    shield: ['.#######.', '.#+++++#.', '.#+###+#.', '..#+##+..', '..#+++#..', '...#+#...', '....#....'],
+  };
+  const CONJURE_FRAME_MS = 80;
+  const CONJURE_RELEASE_FRAME = 3;
+
+  function drawConjureSprite(action, frame, color) {
+    const sprite = conjureSprites[action];
+    if (!sprite || frame === 0 || frame === 5) return;
+    const size = frame === 1 ? 1 : frame === 4 ? 1 : 2;
+    const anchorX = action === 'shield' ? 4 : frame < 3 ? 15 : 21;
+    const anchorY = action === 'freeze' ? -47 : action === 'shield' ? -29 : -36;
+    ctx.globalAlpha = frame === 4 ? 0.45 : 1;
+    for (const [y, row] of sprite.entries()) {
+      for (const [x, pixel] of Array.from(row).entries()) {
+        if (pixel === '.') continue;
+        ctx.fillStyle = pixel === '+' ? '#fff4da' : color;
+        ctx.fillRect(anchorX + (x - 4) * size, anchorY + (y - 3) * size, size, size);
+      }
+    }
+  }
+
+  // Shoulder, fist and blade tip in sprite pixels.
+  const bladeFrames = [
+    [[8,-30], [13,-28], [20,-41]],
+    [[8,-31], [12,-33], [8,-51]],
+    [[7,-32], [10,-37], [-4,-51]],
+    [[9,-31], [20,-31], [43,-33]],
+    [[9,-30], [21,-26], [38,-15]],
+    [[8,-30], [14,-28], [25,-20]],
+  ];
+
+  function drawBladeFrame(frame) {
+    const [shoulder, fist, tip] = bladeFrames[frame];
+    const segment = (a, b, width, color) => {
+      const steps = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]));
+      ctx.fillStyle = color;
+      for (let n = 0; n <= steps; n++) {
+        const x = Math.round(a[0] + (b[0] - a[0]) * n / steps);
+        const y = Math.round(a[1] + (b[1] - a[1]) * n / steps);
+        ctx.fillRect(x - Math.floor(width / 2), y - Math.floor(width / 2), width, width);
+      }
+    };
+    segment(shoulder, fist, 7, '#251931');
+    segment(shoulder, fist, 4, '#a17ccc');
+    segment(fist, tip, 7, '#392459');
+    segment(fist, tip, 4, '#c38dfb');
+    segment(fist, tip, 2, '#fff1ff');
+    const dx = tip[0] - fist[0], dy = tip[1] - fist[1];
+    const scale = 4 / Math.hypot(dx, dy);
+    const guard = [Math.round(-dy * scale), Math.round(dx * scale)];
+    segment([fist[0] - guard[0], fist[1] - guard[1]], [fist[0] + guard[0], fist[1] + guard[1]], 3, '#e4afff');
+    ctx.fillStyle = '#fff1d8';
+    ctx.fillRect(fist[0] - 2, fist[1] - 2, 4, 4);
   }
 
   function drawSprite(sx, sy, sprite, action, frame, glow, mirror) {
@@ -585,19 +661,14 @@
     ctx.scale(mirror ? -size : size, size);
     ctx.rotate(facingLean);
     ctx.imageSmoothingEnabled = false;
-    if (action === 'fall') ctx.globalAlpha = 1 - frame * 0.2;
+    if (action === 'fall') ctx.globalAlpha = 1 - 0.6 * frame / (POSES.fall.length - 1);
 
     const legs = 51;
     ctx.drawImage(sprite, 0, 0, 48, legs, -24, -61, 48, legs);
     ctx.drawImage(sprite, 0, legs, 24, 64 - legs, -24 - stride, legs - 61, 24, 64 - legs);
     ctx.drawImage(sprite, 24, legs, 24, 64 - legs, stride, legs - 61, 24, 64 - legs);
-    if (glow && frame > 0 && (action === 'fireball' || action === 'freeze' || action === 'arcane_blade' || action === 'shield')) {
-      ctx.globalAlpha = 0.3 + frame * 0.16;
-      ctx.fillStyle = glow;
-      const spark = 2 + frame;
-      ctx.fillRect(16 - spark, -32, 2 * spark + 1, 1);
-      ctx.fillRect(16, -32 - spark, 1, 2 * spark + 1);
-    }
+    if (action === 'arcane_blade') drawBladeFrame(frame);
+    else if (glow) drawConjureSprite(action, frame, glow);
     ctx.restore();
   }
 
@@ -771,22 +842,23 @@
       return { w, i, ...toScreen(x0 + (x1 - x0) * progress, y0 + (y1 - y0) * progress, elevation) };
     }).sort((a, b) => a.sy - b.sy);
     sprites.forEach(({ w, i, sx, sy }) => {
+      const pose = poses.get(w.key);
+      const age = pose ? (t - pose.born) / pose.duration : -1;
+      if (pose?.facing && age >= 0 && age < 1) directions.set(w.key, pose.facing);
       const direction = directions.get(w.key) ?? directionBetween(w.x, w.y, 5, 5);
       const sprites = direction.back ? WIZARD_BACK_ART : WIZARD_ART;
       const sprite = sprites[i % sprites.length];
       const dead = w.hp <= 0;
 
-      const pose = poses.get(w.key);
-      const age = pose ? (t - pose.born) / pose.duration : -1;
       const walk = walking.get(w.key)?.[0];
       let action = dead ? 'fall' : 'idle';
-      let frame = dead ? 3 : Math.floor(t / 450) % 4;
+      let frame = dead ? POSES.fall.length - 1 : Math.floor(t / 240) % POSES.idle.length;
       if (age >= 0 && age < 1) {
         action = pose.action;
-        frame = Math.floor(age * 4);
+        frame = Math.floor(age * POSES[action].length);
       } else if (walk) {
         action = 'walk';
-        frame = Math.floor(Math.max(0, t - walk.start) / (STEP_MS / 4)) % 4;
+        frame = Math.floor(Math.max(0, t - walk.start) / (STEP_MS / POSES.walk.length)) % POSES.walk.length;
       } else if (dead && pose?.action === 'fall' && age < 0) {
         action = 'idle';
         frame = 0;
@@ -805,9 +877,13 @@
       ctx.fillStyle = '#15221db0';
       ctx.fill();
       drawSprite(sx, sy + 6, sprite, action, frame, pose?.color, direction.mirror);
-      drawHpBar(sx, sy, w.hp, MAX_HP);
+      const health = pendingHealth.get(w.key);
+      while (health?.length && health[0].at <= t) health.shift();
+      if (!health?.length) pendingHealth.delete(w.key);
+      drawHpBar(sx, sy, health?.[0]?.before ?? w.hp, MAX_HP);
       if (w.chilled && !dead) strokeDiamond(sx, sy, spells.freeze.color, 3);
-      if (w.shielded && !dead) {
+      const chargingShield = pose?.release && pose.action === 'shield' && t < pose.release;
+      if (w.shielded && !dead && !chargingShield) {
         drawShieldPixels(sx, sy - 19, Math.floor(t / 110), 0.72);
       }
       if (state.phase !== 'lobby') {
@@ -893,18 +969,12 @@
     } else if (cast.spell === 'arcane_blade' && elapsed < travel) {
       const sweep = elapsed / travel;
       const direction = Math.atan2(to.sy - from.sy, to.sx - from.sx);
-      const angle = direction - 1.25 + sweep * 2.5;
-      const x = from.sx + (to.sx - from.sx) * 0.46;
-      const y = from.sy + (to.sy - from.sy) * 0.46 - 24;
-      for (let i = 0; i < 10; i++) {
-        const trail = angle - i * 0.13;
-        spellPixel(x + Math.cos(trail) * 34, y + Math.sin(trail) * 29, i < 3 ? 8 : 5, colors[i < 3 ? 1 : 0]);
-      }
-      for (let i = -2; i <= 8; i++) {
-        const px = x + Math.cos(angle) * i * 5;
-        const py = y + Math.sin(angle) * i * 5;
-        spellPixel(px, py, 8, colors[0]);
-        spellPixel(px, py, 4, colors[i < 0 ? 1 : 2]);
+      const angle = direction - 1.2 + sweep * 2.4;
+      const x = from.sx + (to.sx - from.sx) * 0.52;
+      const y = from.sy + (to.sy - from.sy) * 0.52 - 24;
+      for (let i = 0; i < 9; i++) {
+        const trail = angle - i * 0.14;
+        spellPixel(x + Math.cos(trail) * 38, y + Math.sin(trail) * 31, i < 3 ? 8 : 5, colors[i < 3 ? 2 : 1]);
       }
     } else if (cast.spell === 'fireball' && elapsed < travel) {
       const path = p => [
@@ -936,11 +1006,25 @@
     ctx.restore();
   }
 
-  function queueSpellEffect(spell, from, to, born, ground = false, blocked = false) {
-    const travel = spell === 'fireball' ? 360 : spell === 'arcane_blade' ? 360 : 0;
+  function startConjure(caster, spell, target, now) {
+    const walkEnd = walking.get(caster.key)?.at(-1)?.end ?? now;
+    const born = Math.max(now, walkEnd);
+    const frameMs = spell === 'arcane_blade' ? 55 : CONJURE_FRAME_MS;
+    const release = born + frameMs * CONJURE_RELEASE_FRAME;
+    const facing = target && directionBetween(caster.x, caster.y, target.x, target.y);
+    const color = spells[spell]?.color || SHIELD_COLOR;
+    poses.set(caster.key, { action: spell, born, release, duration: frameMs * POSES[spell].length, facing, color });
+    return release;
+  }
+
+  function queueSpellEffect(spell, source, target, born, ground = false, blocked = false) {
+    const from = toScreen(source.x, source.y);
+    const to = toScreen(target.x, target.y);
+    const distance = Math.abs(source.x - target.x) + Math.abs(source.y - target.y);
+    const travel = spell === 'fireball' ? Math.min(320, 100 + 74 * Math.max(0, distance - 1)) : spell === 'arcane_blade' ? 125 : 0;
     const duration = travel + (spell === 'freeze' ? 580 : 340);
     casts.push({ spell, born, duration, travel, from, to, ground, blocked });
-    return { duration, impact: born + travel };
+    return born + travel;
   }
 
   const spellIcons = {
@@ -1038,8 +1122,11 @@
           column.append(spellSlot(icon, id, name, effect, active, disabled,
             () => { selectedSpell = id; terrainMode = !active; render(); }));
         } else {
-          column.append(spellSlot('shield', 'shield', 'Shield', caster?.shielded ? 'Active' : 'Blocks one hit', null,
-            disabled || caster?.shielded, () => {
+          const charges = caster?.shield_charges ?? 0;
+          const shieldText = caster?.shielded ? 'Active · ' + charges + ' left'
+            : charges > 0 ? charges + ' left · Blocks one hit' : 'No charges left';
+          column.append(spellSlot('shield', 'shield', 'Shield', shieldText, null,
+            disabled || caster?.shielded || charges === 0, () => {
               waiting = true;
               render();
               send({ t: 'shield' }).catch(() => { waiting = false; render(); });
@@ -1160,7 +1247,7 @@
     }
   });
 
-  function animate(last) {
+  function animate(last, previous) {
     if (!last) return;
     const now = performance.now();
     if (last.k === 'move' && last.path?.length > 1) {
@@ -1179,29 +1266,31 @@
         poses.set(last.who, { action: 'fall', born: route.at(-1).end, duration: 440, color: '#ff9c53' });
       }
     } else if (last.k === 'terrain') {
-      const caster = state.wizards.find(w => w.key === last.by);
+      const caster = state.wizards.find(z => z.key === last.by);
       if (!caster) return;
-      const color = spells[last.spell].color;
-      const { duration } = queueSpellEffect(last.spell, toScreen(caster.x, caster.y), toScreen(last.x, last.y), now, true);
-      poses.set(caster.key, { action: last.spell, born: now, duration, color });
-      if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, last.x, last.y));
+      const release = startConjure(caster, last.spell, last, now);
+      const impact = queueSpellEffect(last.spell, caster, last, release, true);
+      terrainReveal.set(last.x + ',' + last.y, impact);
     } else if (last.k === 'shield') {
       const w = state.wizards.find(z => z.key === last.who);
-      if (w) {
-        const tile = toScreen(w.x, w.y);
-        casts.push({ spell: 'shield', born: now, duration: 480, from: tile, to: tile });
-        poses.set(w.key, { action: 'shield', born: now, duration: 480, color: SHIELD_COLOR });
-      }
-      if (w) floaters.push({ x: w.x, y: w.y, text: 'SHIELD', color: SHIELD_COLOR, born: now });
+      if (!w) return;
+      const tile = toScreen(w.x, w.y);
+      const release = startConjure(w, 'shield', null, now);
+      casts.push({ spell: 'shield', born: release, duration: 480, from: tile, to: tile });
+      floaters.push({ x: w.x, y: w.y, text: 'SHIELD', color: SHIELD_COLOR, born: release });
     } else if (last.k === 'attack') {
       const w = state.wizards.find(z => z.key === last.target);
       const caster = state.wizards.find(z => z.key === last.by);
       if (!w || !caster) return;
       const color = spells[last.spell].color;
-      if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, w.x, w.y));
-      const { duration, impact } = queueSpellEffect(last.spell, toScreen(caster.x, caster.y),
-        toScreen(w.x, w.y), now, false, last.blocked);
-      poses.set(caster.key, { action: last.spell, born: now, duration, color });
+      const release = startConjure(caster, last.spell, w, now);
+      const impact = queueSpellEffect(last.spell, caster, w, release, false, last.blocked);
+      if (last.damage > 0) {
+        const before = previous?.wizards.find(prior => prior.key === w.key)?.hp ?? Math.min(MAX_HP, w.hp + last.damage);
+        const health = pendingHealth.get(w.key) || [];
+        health.push({ at: impact, before });
+        pendingHealth.set(w.key, health);
+      }
       if (last.blocked || last.damage) {
         const action = last.blocked ? 'shield' : w.hp <= 0 ? 'fall' : 'hit';
         poses.set(w.key, { action, born: impact, duration: 440, color: last.blocked ? SHIELD_COLOR : color });
@@ -1221,12 +1310,15 @@
       if (d.phase === 'playing' && state && state.phase !== 'playing') {
         walking.clear();
         iceSteps.clear();
+        terrainReveal.clear();
+        pendingHealth.clear();
         directions.clear();
         poses.clear();
         casts = [];
         floaters = [];
       }
       if (d.turn !== state?.turn || d.attack_used) terrainMode = false;
+      const previous = state;
       state = d;
       lastAmbienceFrame = -1;
       tileEffects = new Map((d.terrain || []).map(e => [e.x + ',' + e.y, e]));
@@ -1249,7 +1341,7 @@
       updateTurnClock();
       seenSeq = d.seq;
       waiting = false;
-      if (fresh && d.last) animate(d.last);
+      if (fresh && d.last) animate(d.last, previous);
       render();
     } else if (d.t === 'error') {
       waiting = false;

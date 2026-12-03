@@ -8,6 +8,7 @@ pub const MAX_PLAYERS: usize = 4;
 pub const MOVE_POINTS: i32 = 3;
 const TURN_LIMIT: Duration = Duration::from_secs(30);
 const BURN_DAMAGE: i32 = 3;
+const SHIELD_CHARGES: u8 = 3;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spell {
     Fireball,
@@ -368,6 +369,7 @@ pub struct Wizard {
     pub accuracy_bonus: u8,
     chilled: bool,
     shielded: bool,
+    shield_charges: u8,
 }
 
 /// One instance of the game. Every roll happens here, on the bot: a page that
@@ -447,6 +449,7 @@ impl Game {
                 accuracy_bonus: 0,
                 chilled: false,
                 shielded: false,
+                shield_charges: SHIELD_CHARGES,
             })
             .collect();
         self.turn = 0;
@@ -687,6 +690,10 @@ impl Game {
         if wizard.shielded {
             return Err("your shield is already active".into());
         }
+        if wizard.shield_charges == 0 {
+            return Err("no Shield charges left".into());
+        }
+        wizard.shield_charges -= 1;
         wizard.shielded = true;
         self.attack_used = true;
         self.seq += 1;
@@ -798,7 +805,7 @@ impl Game {
             "elevations": self.map.elevations,
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
-                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "shielded": w.shielded,
+                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "shielded": w.shielded, "shield_charges": w.shield_charges,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
             "turn_remaining_ms": (self.phase == Phase::Playing)
@@ -953,6 +960,33 @@ mod tests {
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert!(g.wizards[0].hp < MAX_HP);
         assert!(g.wizards[0].chilled);
+    }
+
+    #[test]
+    fn shield_has_three_independent_charges_and_resets_on_rematch() {
+        let mut rng = StdRng::seed_from_u64(54);
+        let mut game = Game::default();
+        let players = keys(2);
+        game.start(&players, &mut rng).unwrap();
+        let first = game.wizards[0].key.clone();
+        let second = game.wizards[1].key.clone();
+        (game.wizards[0].x, game.wizards[0].y) = (3, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (4, 3);
+        let mut hit = rand::rngs::mock::StepRng::new(0, 0);
+        for remaining in (0..SHIELD_CHARGES).rev() {
+            game.shield(&first).unwrap();
+            assert_eq!(game.wizards[0].shield_charges, remaining);
+            game.end_by_player(&first).unwrap();
+            game.attack(&second, &first, Spell::ArcaneBlade, &mut hit).unwrap();
+            assert!(!game.wizards[0].shielded);
+            game.end_by_player(&second).unwrap();
+        }
+        assert_eq!(game.shield(&first), Err("no Shield charges left".into()));
+        assert!(!game.attack_used);
+        assert_eq!(game.wizards[1].shield_charges, SHIELD_CHARGES);
+        game.forfeit(&second);
+        game.start(&players, &mut rng).unwrap();
+        assert!(game.wizards.iter().all(|wizard| wizard.shield_charges == SHIELD_CHARGES));
     }
 
     #[test]
