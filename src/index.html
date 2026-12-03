@@ -561,7 +561,9 @@
   const POSES = {
     idle:   [[0, 0, 0, 0], [-1, 0, 0, 0], [-1, 0, -0.05, 0], [0, 0, 0.05, 0]],
     walk:   [[0, -2, -0.1, 0.05], [-1, 0, 0, 0.1], [0, 2, 0.1, 0.05], [-1, 0, -0.05, 0]],
-    cast:   [[0, 0, -0.18, -0.08], [-1, 0, -0.35, -0.12], [0, 0, 0.75, 0.14], [0, 0, 0.25, 0.04]],
+    fireball: [[0, 0, -0.15, -0.06], [1, 1, -0.42, -0.13], [-2, 0, 0.53, 0.20], [0, 0, 0.13, 0.06]],
+    freeze:   [[0, 0, 0, 0], [-2, 0, -0.28, -0.05], [-2, 0, 0.22, 0.05], [1, 0, 0.12, 0]],
+    arcane_blade: [[1, 1, -0.3, -0.12], [2, 2, -0.45, -0.21], [-1, 2, 0.75, 0.27], [0, 0, 0.25, 0.09]],
     shield: [[0, 0, -0.15, 0], [1, 1, -0.5, -0.1], [0, 1, -0.75, -0.05], [0, 0, -0.32, 0]],
     hit:    [[0, 0, 0.05, 0], [1, 1, -0.35, -0.25], [1, 1, -0.18, -0.12], [0, 0, -0.05, 0]],
     fall:   [[0, 0, -0.15, 0.23], [1, 1, -0.27, 0.58], [2, 1, -0.18, 1.04], [2, 0, 0, Math.PI / 2]],
@@ -589,7 +591,7 @@
     ctx.drawImage(sprite, 0, 0, 48, legs, -24, -61, 48, legs);
     ctx.drawImage(sprite, 0, legs, 24, 64 - legs, -24 - stride, legs - 61, 24, 64 - legs);
     ctx.drawImage(sprite, 24, legs, 24, 64 - legs, stride, legs - 61, 24, 64 - legs);
-    if (glow && frame > 0 && (action === 'cast' || action === 'shield')) {
+    if (glow && frame > 0 && (action === 'fireball' || action === 'freeze' || action === 'arcane_blade' || action === 'shield')) {
       ctx.globalAlpha = 0.3 + frame * 0.16;
       ctx.fillStyle = glow;
       const spark = 2 + frame;
@@ -806,16 +808,7 @@
       drawHpBar(sx, sy, w.hp, MAX_HP);
       if (w.chilled && !dead) strokeDiamond(sx, sy, spells.freeze.color, 3);
       if (w.shielded && !dead) {
-        const shieldFrame = Math.floor(t / 150) % 4;
-        const shieldScale = 1 + (shieldFrame % 2) * 0.18;
-        ctx.save();
-        ctx.strokeStyle = SHIELD_COLOR;
-        ctx.lineWidth = 3;
-        ctx.globalAlpha = 0.45 + (shieldFrame % 2) * 0.3;
-        ctx.beginPath();
-        ctx.ellipse(sx, sy - 14, 24 * shieldScale, 38 * shieldScale, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
+        drawShieldPixels(sx, sy - 19, Math.floor(t / 110), 0.72);
       }
       if (state.phase !== 'lobby') {
         ctx.font = 'bold 13px ui-monospace, monospace';
@@ -831,46 +824,7 @@
     // Floaters (damage numbers).
     const now = performance.now();
     casts = casts.filter(cast => now - cast.born < cast.duration);
-    for (const cast of casts) {
-      const age = (now - cast.born) / cast.duration;
-      ctx.save();
-      ctx.globalAlpha = 1 - age * 0.65;
-      ctx.strokeStyle = cast.color;
-      ctx.fillStyle = cast.color;
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      if (cast.spell === 'fireball') {
-        const x = cast.from.sx + (cast.to.sx - cast.from.sx) * age;
-        const y = cast.from.sy + (cast.to.sy - cast.from.sy) * age - 28 - Math.sin(Math.PI * age) * 32;
-        ctx.shadowBlur = 18;
-        ctx.shadowColor = cast.color;
-        ctx.arc(x, y, 9, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (cast.spell === 'arcane_blade') {
-        const dx = cast.to.sx - cast.from.sx;
-        const dy = cast.to.sy - cast.from.sy;
-        const swing = Math.min(1, age / 0.58);
-        const angle = Math.atan2(dy, dx);
-        const reach = 0.2 + swing * 0.42;
-        ctx.translate(cast.from.sx + dx * reach, cast.from.sy + dy * reach - 30);
-        ctx.rotate(angle);
-        ctx.shadowBlur = 18;
-        ctx.shadowColor = cast.color;
-        ctx.lineWidth = 8;
-        ctx.arc(0, 0, 35, -1.5, -1.5 + Math.max(0.25, swing * 3));
-        ctx.stroke();
-        ctx.rotate(-1.5 + swing * 3);
-        tileFace('#fff0ff', [[-7, -5], [37, -4], [47, 0], [37, 4], [-7, 5]]);
-        ctx.fillStyle = '#b68af5';
-        ctx.fillRect(-9, -10, 5, 20);
-        ctx.fillStyle = '#734aab';
-        ctx.fillRect(-21, -3, 12, 6);
-      } else {
-        ctx.ellipse(cast.to.sx, cast.to.sy, 12 + 46 * age, 6 + 23 * age, 0, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
+    for (const cast of casts) drawSpellEffect(cast, now);
 
     floaters = floaters.filter(f => now - f.born < 1000);
     for (const f of floaters) {
@@ -888,6 +842,105 @@
     }
 
     requestAnimationFrame(draw);
+  }
+
+  const effectPalettes = {
+    fireball: ['#a03531', '#ff7d34', '#ffe9a1'],
+    freeze: ['#467ab6', '#8de4fa', '#ecffff'],
+    arcane_blade: ['#6944ad', '#c590ff', '#fff1ff'],
+    shield: ['#9a6042', '#eab15a', '#fff0ad'],
+  };
+
+  function spellPixel(x, y, size, color) {
+    ctx.fillStyle = color;
+    ctx.fillRect(Math.round(x / 2) * 2 - size / 2, Math.round(y / 2) * 2 - size / 2, size, size);
+  }
+
+  function spellBurst(x, y, progress, colors, count = 12) {
+    for (let i = 0; i < count; i++) {
+      const angle = i * Math.PI * 2 / count + 0.3;
+      const radius = 8 + progress * (22 + (i % 3) * 7);
+      const px = x + Math.cos(angle) * radius;
+      const py = y + Math.sin(angle) * radius * 0.65;
+      spellPixel(px, py, progress < 0.48 ? 6 : 4, colors[i % 3]);
+      if (progress < 0.6) spellPixel(px * 0.75 + x * 0.25, py * 0.75 + y * 0.25, 2, colors[2]);
+    }
+  }
+
+  function drawShieldPixels(x, y, frame, opacity) {
+    const colors = effectPalettes.shield;
+    const points = [[0,-36],[13,-32],[23,-22],[27,-8],[25,6],[17,20],[0,28],[-17,20],[-25,6],[-27,-8],[-23,-22],[-13,-32]];
+    ctx.save();
+    ctx.globalAlpha *= opacity;
+    for (const [i, [dx, dy]] of points.entries()) {
+      spellPixel(x + dx, y + dy, 6, colors[0]);
+      spellPixel(x + dx, y + dy, 4, colors[(i + frame) % 3 === 0 ? 2 : 1]);
+    }
+    ctx.restore();
+  }
+
+  function drawSpellEffect(cast, now) {
+    const elapsed = now - cast.born;
+    if (elapsed < 0) return;
+    const progress = Math.min(1, elapsed / cast.duration);
+    const frame = Math.floor(elapsed / 65);
+    const colors = effectPalettes[cast.spell];
+    const { from, to } = cast;
+    const travel = cast.travel || 0;
+    ctx.save();
+    if (cast.spell === 'shield') {
+      drawShieldPixels(to.sx, to.sy - 19, frame, 1 - progress * 0.72);
+    } else if (cast.spell === 'arcane_blade' && elapsed < travel) {
+      const sweep = elapsed / travel;
+      const direction = Math.atan2(to.sy - from.sy, to.sx - from.sx);
+      const angle = direction - 1.25 + sweep * 2.5;
+      const x = from.sx + (to.sx - from.sx) * 0.46;
+      const y = from.sy + (to.sy - from.sy) * 0.46 - 24;
+      for (let i = 0; i < 10; i++) {
+        const trail = angle - i * 0.13;
+        spellPixel(x + Math.cos(trail) * 34, y + Math.sin(trail) * 29, i < 3 ? 8 : 5, colors[i < 3 ? 1 : 0]);
+      }
+      for (let i = -2; i <= 8; i++) {
+        const px = x + Math.cos(angle) * i * 5;
+        const py = y + Math.sin(angle) * i * 5;
+        spellPixel(px, py, 8, colors[0]);
+        spellPixel(px, py, 4, colors[i < 0 ? 1 : 2]);
+      }
+    } else if (cast.spell === 'fireball' && elapsed < travel) {
+      const path = p => [
+        from.sx + (to.sx - from.sx) * p,
+        from.sy + (to.sy - from.sy) * p - 22 - Math.sin(Math.PI * p) * 24,
+      ];
+      for (let i = 6; i >= 0; i--) {
+        const p = elapsed / travel - i * 0.047;
+        if (p < 0) continue;
+        const [x, y] = path(p);
+        spellPixel(x, y + ((i + frame) % 3 - 1) * 2, 18 - i * 2, colors[i > 2 ? 0 : 1]);
+        if (i < 3) spellPixel(x - 2, y - 2, 10 - i * 2, colors[2]);
+      }
+    } else {
+      const impact = (elapsed - travel) / (cast.duration - travel);
+      ctx.globalAlpha = 1 - impact * 0.82;
+      const x = to.sx;
+      const y = to.sy - (cast.ground ? 0 : 23);
+      spellBurst(x, y, impact, colors, cast.spell === 'freeze' ? 8 : 12);
+      if (cast.spell === 'freeze') {
+        const height = Math.min(30, 10 + frame * 5);
+        for (let i = -2; i <= 2; i++) {
+          const tip = y - height + Math.abs(i) * 6;
+          for (let n = 0; n < 4; n++) spellPixel(x + 10 * i, tip + 5 * n, 4 + n * 2, colors[n < 1 ? 2 : 1]);
+        }
+      }
+      if (cast.blocked) drawShieldPixels(x, y, frame, 1 - impact);
+    }
+    ctx.restore();
+  }
+
+  function queueSpellEffect(spell, from, to, born, ground = false, blocked = false) {
+    const travel = spell === 'fireball' ? 360 : spell === 'arcane_blade' ? 360 : 0;
+    const duration = travel + (spell === 'freeze' ? 580 : 340);
+    casts.push({ spell, born, duration, travel, from, to, ground, blocked });
+    return { duration, impact: born + travel };
   }
 
   const spellIcons = {
@@ -1129,13 +1182,16 @@
       const caster = state.wizards.find(w => w.key === last.by);
       if (!caster) return;
       const color = spells[last.spell].color;
-      const duration = last.spell === 'fireball' ? 360 : 520;
-      poses.set(caster.key, { action: 'cast', born: now, duration, color });
+      const { duration } = queueSpellEffect(last.spell, toScreen(caster.x, caster.y), toScreen(last.x, last.y), now, true);
+      poses.set(caster.key, { action: last.spell, born: now, duration, color });
       if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, last.x, last.y));
-      casts.push({ spell: last.spell, color, born: now, duration, from: toScreen(caster.x, caster.y), to: toScreen(last.x, last.y) });
     } else if (last.k === 'shield') {
       const w = state.wizards.find(z => z.key === last.who);
-      if (w) poses.set(w.key, { action: 'shield', born: now, duration: 480, color: SHIELD_COLOR });
+      if (w) {
+        const tile = toScreen(w.x, w.y);
+        casts.push({ spell: 'shield', born: now, duration: 480, from: tile, to: tile });
+        poses.set(w.key, { action: 'shield', born: now, duration: 480, color: SHIELD_COLOR });
+      }
       if (w) floaters.push({ x: w.x, y: w.y, text: 'SHIELD', color: SHIELD_COLOR, born: now });
     } else if (last.k === 'attack') {
       const w = state.wizards.find(z => z.key === last.target);
@@ -1143,13 +1199,9 @@
       if (!w || !caster) return;
       const color = spells[last.spell].color;
       if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, w.x, w.y));
-      const duration = last.spell === 'arcane_blade' ? 650 : last.spell === 'fireball' ? 360 : 520;
-      casts.push({
-        spell: last.spell, color, born: now, duration,
-        from: toScreen(caster.x, caster.y), to: toScreen(w.x, w.y),
-      });
-      poses.set(caster.key, { action: 'cast', born: now, duration, color });
-      const impact = now + (last.spell === 'arcane_blade' ? 360 : last.spell === 'fireball' ? duration : 0);
+      const { duration, impact } = queueSpellEffect(last.spell, toScreen(caster.x, caster.y),
+        toScreen(w.x, w.y), now, false, last.blocked);
+      poses.set(caster.key, { action: last.spell, born: now, duration, color });
       if (last.blocked || last.damage) {
         const action = last.blocked ? 'shield' : w.hp <= 0 ? 'fall' : 'hit';
         poses.set(w.key, { action, born: impact, duration: 440, color: last.blocked ? SHIELD_COLOR : color });
