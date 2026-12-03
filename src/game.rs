@@ -701,7 +701,7 @@ impl Game {
         wizard.shielded = true;
         self.attack_used = true;
         self.seq += 1;
-        let action = json!({ "k": "shield", "who": by });
+        let action = json!({ "k": "shield", "who": by, "seq": self.seq });
         self.note(action.clone());
         self.last = Some(action);
         Ok(())
