@@ -12,6 +12,7 @@ const BURN_DAMAGE: i32 = 3;
 pub enum Spell {
     Fireball,
     Freeze,
+    ArcaneBlade,
 }
 
 impl Spell {
@@ -19,6 +20,7 @@ impl Spell {
         match name {
             "fireball" => Some(Self::Fireball),
             "freeze" => Some(Self::Freeze),
+            "arcane_blade" => Some(Self::ArcaneBlade),
             _ => None,
         }
     }
@@ -27,6 +29,7 @@ impl Spell {
         match self {
             Self::Fireball => 4,
             Self::Freeze => 3,
+            Self::ArcaneBlade => 1,
         }
     }
 
@@ -34,13 +37,19 @@ impl Spell {
         match self {
             Self::Fireball => 0.5,
             Self::Freeze => 0.6,
+            Self::ArcaneBlade => 0.8,
         }
+    }
+
+    fn hit_chance(self, accuracy_bonus: u8) -> f64 {
+        (self.base_chance() + accuracy_bonus as f64 / 100.0).min(1.0)
     }
 
     fn roll(self, rng: &mut impl Rng, chance: f64) -> (&'static str, i32) {
         let (name, damage) = match self {
             Self::Fireball => ("fireball", 8..=11),
             Self::Freeze => ("freeze", 5..=7),
+            Self::ArcaneBlade => ("arcane_blade", 6..=8),
         };
         (name, if rng.gen_bool(chance.clamp(0.0, 1.0)) { rng.gen_range(damage) } else { 0 })
     }
@@ -60,6 +69,7 @@ const SPAWNS: [(i32, i32); 4] = [
 pub enum Tile {
     Grass,
     Path,
+    Bridge,
     Water,
     Ice,
     Tree,
@@ -236,13 +246,13 @@ impl Map {
             ("River Crossing", [
                 "###########",
                 "#ggggwgggg#",
-                "#ggtgpgtgg#",
+                "#ggtgbgtgg#",
                 "#gggtwgggg#",
                 "#gtggwggtg#",
-                "#ggggpgggg#",
+                "#ggggbgggg#",
                 "#ggggwgggg#",
                 "#tgggwggwt#",
-                "#ggtgpgtgg#",
+                "#ggtgbgtgg#",
                 "#ggggwgggg#",
                 "###########",
             ]),
@@ -269,6 +279,7 @@ impl Map {
                     b'w' => Tile::Water,
                     b't' => Tile::Tree,
                     b'p' => Tile::Path,
+                    b'b' => Tile::Bridge,
                     _ => Tile::Grass,
                 };
             }
@@ -328,6 +339,7 @@ impl Map {
                     .map(|t| match t {
                         Tile::Grass => 'g',
                         Tile::Path => 'p',
+                        Tile::Bridge => 'b',
                         Tile::Water => 'w',
                         Tile::Ice => 'i',
                         Tile::Tree => 't',
@@ -514,6 +526,7 @@ impl Game {
                 "key": w.key,
                 "fireball": self.spell_obstacle(caster, (w.x, w.y), Spell::Fireball),
                 "freeze": self.spell_obstacle(caster, (w.x, w.y), Spell::Freeze),
+                "arcane_blade": self.spell_obstacle(caster, (w.x, w.y), Spell::ArcaneBlade),
             }))
             .collect()
     }
@@ -521,8 +534,9 @@ impl Game {
     fn terrain_obstacle(&self, x: i32, y: i32, spell: Spell) -> Option<&'static str> {
         let tile = self.map.tile_at(x, y);
         let allowed = match spell {
-            Spell::Fireball => matches!(tile, Some(Tile::Grass | Tile::Path)),
+            Spell::Fireball => matches!(tile, Some(Tile::Grass | Tile::Path | Tile::Bridge)),
             Spell::Freeze => tile == Some(Tile::Water),
+            Spell::ArcaneBlade => false,
         };
         if !allowed { return Some("that spell cannot affect this tile"); }
         if self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y)) {
@@ -545,6 +559,7 @@ impl Game {
                 "freeze"
             }
             Spell::Fireball => "fireball",
+            Spell::ArcaneBlade => return Err("Arcane Blade only targets wizards".into()),
         };
         self.terrain.push(TerrainEffect { x, y, spell, expires: self.turn_serial + self.wizards.len() as u64 });
         self.attack_used = true;
@@ -636,7 +651,7 @@ impl Game {
         }
         self.attack_used = true;
         let caster_accuracy = self.wizards[i].accuracy_bonus;
-        let chance = spell.base_chance() + caster_accuracy as f64 / 100.0;
+        let chance = spell.hit_chance(caster_accuracy);
         let (name, rolled_damage) = spell.roll(rng, chance);
         self.wizards[i].accuracy_bonus = (caster_accuracy + 1).min(100);
         let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
@@ -1020,6 +1035,19 @@ mod tests {
     }
 
     #[test]
+    fn randomized_rivers_have_three_walkable_bridges() {
+        for seed in 0..64 {
+            let map = Map::from_seed(seed);
+            if map.name != "River Crossing" { continue; }
+            let bridges: Vec<_> = map.grid.iter().enumerate().flat_map(|(y, row)| {
+                row.iter().enumerate().filter_map(move |(x, tile)| (*tile == Tile::Bridge).then_some((x as i32, y as i32)))
+            }).collect();
+            assert_eq!(bridges.len(), 3);
+            assert!(bridges.into_iter().all(|(x, y)| map.walkable(x, y)));
+        }
+    }
+
+    #[test]
     fn compact_arenas_connect_all_spawns() {
         for index in 0..4 {
             let map = Map::arena(index);
@@ -1032,6 +1060,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arcane_blade_requires_orthogonal_adjacency_and_uses_accuracy_bonus() {
+        let rng = &mut StdRng::seed_from_u64(29);
+        let mut game = Game::default();
+        game.start(&keys(2), rng).unwrap();
+        let caster = game.wizards[0].key.clone();
+        let target = game.wizards[1].key.clone();
+        (game.wizards[0].x, game.wizards[0].y) = (3, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (4, 4);
+
+        let spell = Spell::parse("arcane_blade").unwrap();
+        assert_eq!(spell.hit_chance(0), 0.8);
+        assert!((spell.hit_chance(1) - 0.81).abs() < f64::EPSILON);
+        assert_eq!(spell.hit_chance(50), 1.0);
+        assert_eq!(game.targets()[0]["arcane_blade"], "out of range");
+        assert!(game.attack(&caster, &target, spell, rng).is_err());
+        assert!(game.cast_terrain(&caster, 2, 3, spell).is_err());
+        assert!(!game.attack_used);
+
+        game.wizards[1].y = 3;
+        assert_eq!(game.targets()[0]["arcane_blade"], Value::Null);
+        game.attack(&caster, &target, spell, rng).unwrap();
+        assert!(game.attack_used);
+        assert_eq!(game.last.as_ref().unwrap()["spell"], "arcane_blade");
+        assert_eq!(game.wizards[0].accuracy_bonus, 1);
+        assert!((spell.hit_chance(game.wizards[0].accuracy_bonus) - 0.81).abs() < f64::EPSILON);
     }
 
     #[test]

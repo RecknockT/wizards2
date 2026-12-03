@@ -22,13 +22,13 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 17;
+const VERSION: u64 = 19;
 const BUNDLE: &str = include_str!("index.html");
 
 fn manifest() -> AppManifest {
     AppManifest {
         name: "Wizards 2".into(),
-        description: "A turn-based arena: roll initiative, then move up to 3 steps and cast Fireball, Freeze, or Shield once per turn - each spell cast raises that wizard's accuracy by 1% - until one stands.".into(),
+        description: "A turn-based arena: roll initiative, then move up to 3 steps and cast Fireball, Freeze, Arcane Blade, or Shield once per turn - each spell cast raises that wizard's accuracy by 1% - until one stands.".into(),
         icon: "\u{1F9D9}".into(),
         version: VERSION,
         permissions: Vec::new(),
@@ -199,7 +199,7 @@ async fn act(
         Some("move") => table.game.step(from, msg["x"].as_i64().unwrap_or(-1) as i32, msg["y"].as_i64().unwrap_or(-1) as i32),
         Some("attack") => match msg["spell"].as_str().and_then(game::Spell::parse) {
             Some(spell) => table.game.attack(from, msg["target"].as_str().unwrap_or(""), spell, &mut rng),
-            None => Err("choose Fireball or Freeze".into()),
+            None => Err("choose Fireball, Freeze, or Arcane Blade".into()),
         },
         Some("terrain") => match (
             msg["x"].as_i64().and_then(|n| i32::try_from(n).ok()),

@@ -6,10 +6,11 @@
 <style>
   * { box-sizing: border-box; }
   body {
-    margin: 0; height: 100vh; display: flex; flex-direction: column; gap: 8px; padding: 14px;
+    margin: 0; height: 100vh; display: flex; flex-direction: column; gap: 8px; padding: 14px; isolation: isolate;
     font: 14px/1.35 "Segoe UI", system-ui, sans-serif; color: #e9e2d4; overflow: hidden;
     background: radial-gradient(ellipse at 50% 36%, #263337, #151b23 52%, #101219 84%);
   }
+  #ambience { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; pointer-events: none; z-index: -1; }
   #status {
     align-self: center; padding: 7px 22px; border: 1px solid #81745d70; border-radius: 8px;
     background: #171d25; color: #e5d9c4; font-size: 17px; font-weight: 650; text-align: center;
@@ -29,7 +30,18 @@
   }
   #lobby, #controls { display: flex; justify-content: center; align-items: center; gap: 8px; flex-wrap: wrap; }
   #lobby:empty, #controls:empty, #hint:empty, #log:empty { display: none; }
-  #controls span { padding: 4px 12px; color: #e5d9c4; font-variant-numeric: tabular-nums; }
+  #end-turn { padding: 8px 17px; border-color: #b99053; background: linear-gradient(#ffdc96,#cc9d51); color: #291b11; font-weight: 800; }
+  #end-turn:hover:not(:disabled) { background: #ffe3ac; }
+  #controls { display: grid; justify-content: stretch; width: min(100%, 860px); margin-inline: auto; gap: 5px; }
+  .spell-hotbar { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; padding: 5px; border: 1px solid #716044; border-radius: 8px; background: #13171c; }
+  .spell-column { display: grid; grid-template-rows: repeat(2, minmax(46px, auto)); gap: 5px; }
+  .spell-slot { display: grid; grid-template-columns: 32px minmax(0,1fr); gap: 1px 6px; align-items: center; text-align: left; min-height: 46px; padding: 5px; border-color: #514437; background: linear-gradient(#332e33,#23262c); }
+  .spell-slot[aria-pressed="true"] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
+  .spell-slot canvas { grid-row: 1 / 3; width: 32px; height: 32px; border: 1px solid #ffffff24; border-radius: 4px; background: #171923; image-rendering: pixelated; }
+  .spell-slot strong { font-size: 12px; line-height: 1.1; }
+  .spell-slot small { color: #d2c8b8; font-size: 10px; line-height: 1.1; }
+  .turn-stats { text-align:center; color:#d9c9ab; font-size:12px; font-variant-numeric:tabular-nums; }
+  @media(max-width:630px) { #end-turn { padding-inline: 9px; } }
   #hint { text-align: center; color: #c4c8cb; min-height: 18px; }
   button {
     font: inherit; font-weight: 600; padding: 7px 12px; border-radius: 6px;
@@ -38,6 +50,7 @@
   button:hover:not(:disabled), button:focus-visible { border-color: #ffe0a1; }
   button:disabled { opacity: .52; cursor: default; }
   button.primary { border-color: #b8955b; background: #3b3021; color: #ffe0a1; }
+  button.arcane_blade { color: #e7bdff; }
   button.freeze { color: #aeeaff; }
   button.fireball { color: #ffc597; }
   button.shield { color: #ffe0a1; }
@@ -50,9 +63,11 @@
 </style>
 </head>
 <body>
+  <canvas id="ambience" width="384" height="240" aria-hidden="true"></canvas>
   <div id="turn-header">
     <div id="status">Summoning the arena.</div>
     <div id="turn-clock" role="timer" aria-label="Turn time remaining" hidden></div>
+    <button type="button" id="end-turn" hidden>End turn</button>
   </div>
   <div id="canvas-wrap"><canvas id="arena" width="1512" height="820"></canvas></div>
   <div id="lobby"></div>
@@ -93,6 +108,9 @@
   const poses = new Map();
   let hover = null;
   let mapTiles = [];
+  let torches = new Set();
+  let riverAxis = null;
+  const iceSteps = new Map();
   const LEVEL_RISE = 15;
   let turnEndsAt = null;
   let selectedSpell = 'fireball';
@@ -101,12 +119,44 @@
   const spells = {
     fireball: { name: 'Fireball', range: 4, chance: 0.50, damage: '8–11 damage', color: '#ff8a3d' },
     freeze: { name: 'Freeze', range: 3, chance: 0.60, damage: '5–7 damage', color: '#8fe5ff' },
+    arcane_blade: { name: 'Arcane Blade', range: 1, chance: 0.80, damage: '6–8 damage', color: '#e7bdff' },
   };
   const walking = new Map();
   const directions = new Map();
   const STEP_MS = 150;
   const SHIELD_COLOR = '#ffe69a';
   const $ = (id) => document.getElementById(id);
+  const atmosphere = $('ambience');
+  const sky = atmosphere.getContext('2d');
+  let landscape;
+  let lastAmbienceFrame = -1;
+  const biomes = {
+    'Broken Cloister': {
+      name: 'Woodland ruins',
+      sky: ['#302d3d', '#1a2527', '#242834', '#1b2529', '#121d22', '#dfb288'],
+    },
+    'Twin Pools': {
+      name: 'Snowy mountain',
+      sky: ['#394e69', '#263c52', '#52677f', '#334860', '#213548', '#e7f5ff'],
+      ground: [[190, 216, 232], [129, 164, 181], [47, 101, 143], [119, 144, 165]],
+      banks: ['#768e9e', '#5f798e'],
+      growth: 'snow',
+    },
+    'River Crossing': {
+      name: 'River valley',
+      sky: ['#263c47', '#142427', '#24353e', '#172c34', '#102229', '#a4d4ca'],
+      ground: [[73, 108, 62], [157, 110, 68], [37, 105, 115], [88, 105, 105]],
+    },
+    'Twin Citadels': {
+      name: 'Sandstone desert',
+      sky: ['#734438', '#442f31', '#664137', '#4d3633', '#34282a', '#f4bf78'],
+      ground: [[196, 146, 88], [145, 94, 54], [31, 114, 108], [172, 123, 77]],
+      banks: ['#9c6e4b', '#805339'],
+      growth: 'cactus',
+    },
+  };
+  const activeBiome = () => biomes[state?.arena] || biomes['Broken Cloister'];
+  const textureCache = new Map();
   const canvas = $('arena');
   const ctx = canvas.getContext('2d');
 
@@ -176,6 +226,42 @@
     '#': [64, 64, '#575b61'],
   };
 
+  function biomeTexture(original, biome, pine = false) {
+    if (!biome.ground || (pine && biome.growth !== 'snow')) return original;
+    const key = biome.name + (pine ? ':pine' : ':terrain');
+    if (textureCache.has(key)) return textureCache.get(key);
+    const image = document.createElement('canvas');
+    image.width = original.naturalWidth;
+    image.height = original.naturalHeight;
+    const paint = image.getContext('2d');
+    paint.drawImage(original, 0, 0);
+    const pixels = paint.getImageData(0, 0, image.width, image.height);
+    const reference = [93, 125, 72, 91];
+    for (let y = 0; y < image.height; y++) {
+      for (let x = 0; x < image.width; x++) {
+        const offset = (y * image.width + x) * 4;
+        const [r, g, b, a] = pixels.data.subarray(offset, offset + 4);
+        if (!a) continue;
+        const light = (r * 2 + g * 5 + b) / 8;
+        if (pine) {
+          if (g <= r || light < 72) continue;
+          const snow = light > 105;
+          const color = snow ? [205, 230, 240] : [80, 121, 132];
+          for (let channel = 0; channel < 3; channel++) pixels.data[offset + channel] = color[channel] + (light % 19);
+        } else {
+          const material = (x >= image.width / 2 ? 1 : 0) + (y >= image.height / 2 ? 2 : 0);
+          const shade = (light - reference[material]) * 1.25;
+          for (let channel = 0; channel < 3; channel++) {
+            pixels.data[offset + channel] = biome.ground[material][channel] + shade;
+          }
+        }
+      }
+    }
+    paint.putImageData(pixels, 0, 0);
+    textureCache.set(key, image);
+    return image;
+  }
+
   function drawTileSurface(sx, sy, kind, variant) {
     const [u, v, color] = TERRAIN[kind];
     fillDiamond(sx, sy, color);
@@ -184,7 +270,7 @@
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.transform(HALF_W / size, HALF_H / size, -HALF_W / size, HALF_H / size, sx, sy - HALF_H);
-    ctx.drawImage(TERRAIN_ART, u + (variant % 2) * size, v + (variant >> 1) * size, size, size, 0, 0, size, size);
+    ctx.drawImage(biomeTexture(TERRAIN_ART, activeBiome()), u + (variant % 2) * size, v + (variant >> 1) * size, size, size, 0, 0, size, size);
     ctx.restore();
   }
 
@@ -196,30 +282,228 @@
     }
   }
 
+  function drawAmbience(t) {
+    const frame = Math.floor(t / 90);
+    if (frame === lastAmbienceFrame) return;
+    lastAmbienceFrame = frame;
+    const arena = state?.arena;
+    const biome = activeBiome();
+    const palette = biome.sky;
+    const { width, height } = atmosphere;
+    if (!landscape || landscape.arena !== arena) {
+      const image = document.createElement('canvas');
+      image.width = width;
+      image.height = height;
+      const paint = image.getContext('2d');
+      const haze = paint.createLinearGradient(0, 0, 0, height);
+      haze.addColorStop(0, palette[0]);
+      haze.addColorStop(0.63, palette[1]);
+      haze.addColorStop(1, '#0e161b');
+      paint.fillStyle = haze;
+      paint.fillRect(0, 0, width, height);
+      for (let layer = 0; layer < 3; layer++) {
+        paint.fillStyle = palette[layer + 2];
+        for (let x = 0; x < width; x++) {
+          const ridge = biome.growth === 'snow'
+            ? Math.abs(Math.sin(x * (0.017 + layer * 0.003) + layer)) * -49 + Math.sin(x * 0.096 - layer) * 6
+            : Math.sin(x * (biome.growth === 'cactus' ? 0.016 : 0.023) + layer) * 20 + Math.sin(x * 0.055 - layer) * 6;
+          const valley = 20 * Math.sin(Math.PI * x / width);
+          let y = Math.floor(115 + layer * 34 + ridge + valley);
+          const trunk = (x + layer * 7) % (13 - layer);
+          if (trunk <= 3 && layer > 0 && !biome.growth) y -= (4 - trunk) * (layer + 1);
+          paint.fillRect(x, y, 1, height - y);
+          if (biome.growth === 'snow' && layer === 0 && y < 99) {
+            paint.fillStyle = '#b5ccdc';
+            paint.fillRect(x, y, 1, (99 - y) * 0.56);
+            paint.fillStyle = palette[layer + 2];
+          }
+        }
+      }
+      landscape = { arena, image };
+    }
+    sky.drawImage(landscape.image, 0, 0);
+    sky.fillStyle = palette[5];
+    for (let i = 0; i < (biome.growth === 'snow' ? 38 : 20); i++) {
+      const x = (i * 71 + frame * (0.20 + (i % 4) * 0.07)) % width;
+      const y = biome.growth === 'snow'
+        ? (i * 53 + frame * (0.22 + (i % 3) * 0.13)) % height
+        : 31 + (i * 53 % 178) + Math.sin(frame * 0.025 + i) * 7;
+      sky.globalAlpha = 0.08 + (1 + Math.sin(frame * 0.038 + i)) * 0.14;
+      sky.fillRect(Math.floor(x), Math.floor(y), i % 6 === 0 ? 2 : 1, 1);
+    }
+    sky.globalAlpha = 1;
+  }
+
+  function drawBoundary(sx, top, x, y, t) {
+    const variation = (x * 17 + y * 13) % 7;
+    if (variation < 4) {
+      ctx.fillStyle = activeBiome().banks?.[1] || '#33473b';
+      ctx.fillRect(sx - 19 + variation * 6, top + 8, 12, 3);
+      ctx.fillRect(sx - 15 + variation * 6, top + 11, 6, 2);
+      ctx.fillStyle = activeBiome().banks?.[0] || '#637752';
+      ctx.fillRect(sx - 17 + variation * 6, top + 8, 5, 2);
+    }
+    if ((x === 0 || x === 10) && (y === 0 || y === 10)) {
+      fillDiamond(sx, top, '#303237', 17, 10);
+      ctx.fillStyle = '#3b3538';
+      ctx.fillRect(sx - 6, top - 13, 12, 13);
+      fillDiamond(sx, top - 13, '#988775', 10, 6);
+      drawTorch(sx, top - 12, t);
+    }
+  }
+
+  function drawTorch(sx, sy, t) {
+    const flicker = Math.floor(t / 85 + sx) % 4;
+    const fade = (t % 1100) / 1100;
+    fillDiamond(sx, sy, '#f0a64c26', 26 + flicker, 13);
+    ctx.fillStyle = '#27212b';
+    ctx.fillRect(sx - 3, sy - 13, 6, 15);
+    ctx.fillStyle = '#ff853f';
+    ctx.fillRect(sx - 5, sy - 19 - flicker, 10, 10 + flicker);
+    ctx.fillStyle = '#ffe891';
+    ctx.fillRect(sx - 2, sy - 19, 4, 7);
+    ctx.fillStyle = '#ffd17b';
+    ctx.save();
+    ctx.globalAlpha = 1 - fade;
+    ctx.fillRect(sx + flicker, sy - 20 - Math.floor(fade * 19), 2, 2);
+    ctx.restore();
+  }
+
+  const riverLeaves = [
+    [0.2, 510, -0.12, '#f4b458'],
+    [3.1, 690, 0.07, '#c99c61'],
+    [7.4, 580, 0.18, '#df773e'],
+    [9.9, 760, -0.24, '#d3c572'],
+  ];
+  const riverLanes = [
+    [-0.34, 0.2, 480, 0.26],
+    [-0.16, 1.1, 725, 0.36],
+    [0.05, 0.6, 545, 0.33],
+    [0.23, 1.6, 640, 0.24],
+    [0.36, 0.8, 830, 0.17],
+  ];
+
+  function drawRiverCurrent(x, y, sx, sy, t) {
+    const alongX = riverAxis === 'x';
+    const cell = alongX ? x : y;
+    const sign = alongX ? 1 : -1;
+    const point = (along, across) => ({
+      x: sx + sign * (along - cell - across) * HALF_W,
+      y: sy + (along - cell + across) * HALF_H,
+    });
+
+    ctx.save();
+    diamond(sx, sy, HALF_W, HALF_H);
+    ctx.clip();
+    for (const [lane, phase, speed, length] of riverLanes) {
+      const spacing = 2.1;
+      const distance = t / speed + phase;
+      const streak = distance + spacing * Math.round((cell - distance) / spacing);
+      if (Math.abs(streak - cell) > 0.85) continue;
+      const drift = lane + 0.035 * Math.sin(t / 900 + streak);
+      const start = point(streak - length / 2, drift);
+      const end = point(streak + length / 2, drift + 0.015);
+      ctx.strokeStyle = '#88d7d068';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(start.x), Math.round(start.y));
+      ctx.lineTo(Math.round(end.x), Math.round(end.y));
+      ctx.stroke();
+    }
+    for (const [index, [phase, speed, lane, color]] of riverLeaves.entries()) {
+      const rhythm = t / (890 + index * 170) + index;
+      const distance = 0.1 + ((t / speed + phase + 0.11 * Math.sin(rhythm) + 11) % 11);
+      if (Math.abs(distance - cell) > 0.74) continue;
+      const drift = lane + 0.055 * Math.sin(rhythm * 0.68 + phase);
+      const leaf = point(distance, drift);
+      const wake = point(distance - 0.13, drift);
+      ctx.fillStyle = '#bde8da80';
+      ctx.fillRect(wake.x - 3, wake.y + 3, 7, 2);
+      ctx.fillStyle = '#694421';
+      ctx.fillRect(leaf.x - 4, leaf.y, 9, 4);
+      ctx.fillStyle = color;
+      ctx.fillRect(leaf.x - 3, leaf.y - 2, 7, 4);
+      ctx.fillStyle = '#ffe0a4';
+      ctx.fillRect(leaf.x - 1, leaf.y - 2, 3, 1);
+    }
+    ctx.restore();
+  }
+
+  function drawBridge(sx, sy) {
+    const u = riverAxis === 'x' ? HALF_W : -HALF_W;
+    ctx.save();
+    ctx.transform(u / 32, HALF_H / 32, -u / 32, HALF_H / 32, sx, sy - HALF_H);
+    ctx.fillStyle = '#382821';
+    ctx.fillRect(5, 0, 22, 32);
+    for (let board = 0; board < 8; board++) {
+      const y = board * 4;
+      ctx.fillStyle = ['#93603c', '#aa784b', '#825538'][board % 3];
+      ctx.fillRect(6, y, 20, 3.5);
+      ctx.fillStyle = '#d3a16a';
+      ctx.fillRect(7, y, 18, 0.6);
+      ctx.fillStyle = '#2b2220';
+      ctx.fillRect(8, y + 1, 1, 1);
+      ctx.fillRect(23, y + 1, 1, 1);
+    }
+    ctx.fillStyle = '#684631';
+    ctx.fillRect(5, 0, 2, 32);
+    ctx.fillRect(25, 0, 2, 32);
+    ctx.restore();
+  }
+
+  function drawIceStep(sx, sy, elapsed) {
+    if (elapsed < 0 || elapsed >= 700) return;
+    const fade = elapsed / 700;
+    ctx.save();
+    ctx.globalAlpha = 1 - fade;
+    ctx.strokeStyle = '#fff9dc';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx - 26, sy + 3);
+    ctx.lineTo(sx - 12, sy - 5);
+    ctx.lineTo(sx - 4, sy + 5);
+    ctx.lineTo(sx + 9, sy - 4);
+    ctx.lineTo(sx + 23, sy + 3);
+    ctx.moveTo(sx - 4, sy + 5);
+    ctx.lineTo(sx + 2, sy + 13);
+    ctx.stroke();
+    ctx.fillStyle = '#b1f1ff';
+    for (let i = 0; i < 5; i++) {
+      const angle = i * Math.PI * 2 / 5;
+      ctx.fillRect(sx + Math.cos(angle) * fade * 29, sy + Math.sin(angle) * fade * 13 - fade * 19, 3, 3);
+    }
+    ctx.restore();
+  }
+
   function drawTile(x, y, tile, t, edge) {
     const { sx, sy } = toScreen(x, y);
     const variant = (x * 17 + y * 31 + x * y * 3) % 4;
     const level = elevationAt(x, y);
     const leftDrop = (level - elevationAt(x, y + 1)) * LEVEL_RISE;
     const rightDrop = (level - elevationAt(x + 1, y)) * LEVEL_RISE;
-    if (leftDrop > 0) drawBank(sx, sy, -1, leftDrop, '#545143', '#35392e');
-    if (rightDrop > 0) drawBank(sx, sy, 1, rightDrop, '#414136', '#2b3027');
+    const biome = activeBiome();
+    const bank = biome.banks;
+    if (leftDrop > 0) drawBank(sx, sy, -1, leftDrop, bank?.[0] || '#545143', bank?.[1] || '#35392e');
+    if (rightDrop > 0) drawBank(sx, sy, 1, rightDrop, bank?.[1] || '#414136', '#36302b');
     if (tile === '#') {
       const top = sy - (edge ? 14 : 24);
       tileFace('#444952', [[sx - HALF_W, top], [sx, top + HALF_H], [sx, sy + HALF_H + 6], [sx - HALF_W, sy + 6]]);
       tileFace('#30343e', [[sx + HALF_W, top], [sx, top + HALF_H], [sx, sy + HALF_H + 6], [sx + HALF_W, sy + 6]]);
       drawTileSurface(sx, top, '#', variant);
       strokeDiamond(sx, top, '#24293299', 2);
+      if (edge) drawBoundary(sx, top, x, y, t);
+      if (torches.has(x + ',' + y)) drawTorch(sx, top, t);
       return;
     }
 
-    drawTileSurface(sx, sy, tile === 't' ? 'g' : tile === 'i' ? 'w' : tile, variant);
+    drawTileSurface(sx, sy, tile === 't' ? 'g' : (tile === 'i' || tile === 'b') ? 'w' : tile, variant);
     const effect = tileEffects.get(x + ',' + y);
     if (effect?.kind === 'ice') {
       fillDiamond(sx, sy, effect.turns ? '#96dfffac' : '#c9f4ff88');
       strokeDiamond(sx, sy, '#c6f4ff', 2);
       trace({ sx: sx - 17, sy }, { sx: sx + 8, sy: sy - 12 }, '#e4fbff9c');
       trace({ sx: sx - 17, sy }, { sx: sx + 19, sy: sy + 9 }, '#e4fbff9c');
+      drawIceStep(sx, sy, performance.now() - (iceSteps.get(x + ',' + y) ?? -Infinity));
     } else if (effect?.kind === 'fire') {
       fillDiamond(sx, sy, '#7d2a19b5');
       strokeDiamond(sx, sy, '#ff9c53', 2);
@@ -234,21 +518,38 @@
       }
     }
     strokeDiamond(sx, sy, tile === 'w' ? '#70a9a875' : '#172d213d', 1);
-    if (tile === 'w') {
-      const offset = Math.floor(Math.sin(t * 0.002 + (x + y) * 0.9) * 3) * 2;
-      ctx.fillStyle = '#8fd9d264';
-      ctx.fillRect(sx - 16 + offset, sy - 4, 12, 2);
-      ctx.fillRect(sx + 6 + offset, sy + 9, 13, 2);
+    if (tile === 'w' || tile === 'b') {
+      if ((riverAxis === 'x' && y === 5) || (riverAxis === 'y' && x === 5)) {
+        drawRiverCurrent(x, y, sx, sy, t);
+      } else {
+        const offset = Math.floor(Math.sin(t * 0.002 + (x + y) * 0.9) * 3) * 2;
+        ctx.fillStyle = '#8fd9d264';
+        ctx.fillRect(sx - 16 + offset, sy - 4, 12, 2);
+        ctx.fillRect(sx + 6 + offset, sy + 9, 13, 2);
+      }
+      if (tile === 'b') drawBridge(sx, sy);
     }
     if (tile === 't') {
       ctx.beginPath();
       ctx.ellipse(sx + 6, sy + 2, 26, 10, 0, 0, Math.PI * 2);
       ctx.fillStyle = '#10231b80';
       ctx.fill();
-      if (PINE_ART.complete && PINE_ART.naturalWidth) {
+      if (biome.growth === 'cactus') {
+        ctx.fillStyle = '#303b31';
+        ctx.fillRect(sx - 7, sy - 51, 15, 55);
+        ctx.fillRect(sx - 19, sy - 36, 13, 25);
+        ctx.fillRect(sx + 7, sy - 41, 12, 29);
+        ctx.fillStyle = '#678246';
+        ctx.fillRect(sx - 4, sy - 48, 9, 48);
+        ctx.fillRect(sx - 16, sy - 33, 12, 18);
+        ctx.fillRect(sx + 5, sy - 38, 11, 23);
+        ctx.fillStyle = '#b1a759';
+        ctx.fillRect(sx - 2, sy - 44, 2, 38);
+        ctx.fillRect(sx + 11, sy - 35, 2, 14);
+      } else if (PINE_ART.complete && PINE_ART.naturalWidth) {
         ctx.save();
         ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(PINE_ART, sx - 28, sy - 64, 56, 69);
+        ctx.drawImage(biomeTexture(PINE_ART, biome, true), sx - 28, sy - 64, 56, 69);
         ctx.restore();
       } else {
         tileFace('#284535', [[sx, sy - 48], [sx + 22, sy - 9], [sx, sy - 3], [sx - 22, sy - 9]]);
@@ -365,6 +666,7 @@
   }
 
   function draw(t) {
+    drawAmbience(t);
     updateTurnClock();
     ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
     const playing = state && state.phase === 'playing';
@@ -391,11 +693,27 @@
 
     // Attackable foes: red pulse on their tile.
     if (playing && state.turn === me() && terrainMode && !state.attack_used) {
+      const color = spells[selectedSpell].color;
       for (const [x, y] of state.terrain_targets?.[selectedSpell] || []) {
         const { sx, sy } = toScreen(x, y);
-        const hovered = hover?.x === x && hover?.y === y;
-        if (hovered) fillDiamond(sx, sy, spells[selectedSpell].color + '55');
-        strokeDiamond(sx, sy, spells[selectedSpell].color, hovered ? 4 : 2);
+        if (hover?.x === x && hover?.y === y) {
+          fillDiamond(sx, sy, color + '66', HALF_W - 8, HALF_H - 5);
+          diamond(sx, sy, HALF_W - 8, HALF_H - 5);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+        fillDiamond(sx, sy, '#16151ce6', 16, 11);
+        ctx.fillStyle = color;
+        if (selectedSpell === 'fireball') {
+          ctx.fillRect(sx - 3, sy - 5, 6, 10);
+          ctx.fillRect(sx - 5, sy, 10, 4);
+          ctx.fillStyle = '#fff3d1';
+          ctx.fillRect(sx - 1, sy - 2, 2, 5);
+        } else {
+          fillDiamond(sx, sy, color, 6, 6);
+          fillDiamond(sx, sy, '#effbff', 2, 3);
+        }
       }
     }
     if (playing && state.turn === me() && !terrainMode && !state.attack_used) {
@@ -528,6 +846,25 @@
         ctx.shadowColor = cast.color;
         ctx.arc(x, y, 9, 0, Math.PI * 2);
         ctx.fill();
+      } else if (cast.spell === 'arcane_blade') {
+        const dx = cast.to.sx - cast.from.sx;
+        const dy = cast.to.sy - cast.from.sy;
+        const swing = Math.min(1, age / 0.58);
+        const angle = Math.atan2(dy, dx);
+        const reach = 0.2 + swing * 0.42;
+        ctx.translate(cast.from.sx + dx * reach, cast.from.sy + dy * reach - 30);
+        ctx.rotate(angle);
+        ctx.shadowBlur = 18;
+        ctx.shadowColor = cast.color;
+        ctx.lineWidth = 8;
+        ctx.arc(0, 0, 35, -1.5, -1.5 + Math.max(0.25, swing * 3));
+        ctx.stroke();
+        ctx.rotate(-1.5 + swing * 3);
+        tileFace('#fff0ff', [[-7, -5], [37, -4], [47, 0], [37, 4], [-7, 5]]);
+        ctx.fillStyle = '#b68af5';
+        ctx.fillRect(-9, -10, 5, 20);
+        ctx.fillStyle = '#734aab';
+        ctx.fillRect(-21, -3, 12, 6);
       } else {
         ctx.ellipse(cast.to.sx, cast.to.sy, 12 + 46 * age, 6 + 23 * age, 0, 0, Math.PI * 2);
         ctx.stroke();
@@ -553,6 +890,38 @@
     requestAnimationFrame(draw);
   }
 
+  const spellIcons = {
+    fireball: ['.....#..','....##..','...#++..','..#++#..','..#++##.','.#++++#.','.#++++#.','..####..'],
+    freeze: ['...+....','.#.+.#..','..#+#...','++++++++','..#+#...','.#.+.#..','...+....','........'],
+    arcane_blade: ['......##','.....#+#','....#+#.','...#+#..','..#+#...','##+#....','.+#.....','+#.#....'],
+    ignite: ['....#...','...#+...','..#++#..','..#++#..','...##...','...++...','########','.++++++.'],
+    ice: ['...+....','.#.+.#..','..#+#...','...+....','...+....','..#.#...','.#+++#..','..###...'],
+    shield: ['.######.','.#++++#.','.#+##+#.','.#+##+#.','.#++++#.','..#++#..','...##...','........'],
+  };
+
+  function spellSlot(icon, family, name, detail, active, disabled, activate) {
+    const button = document.createElement('button');
+    button.className = 'spell-slot ' + family;
+    if (active !== null) button.setAttribute('aria-pressed', active);
+    button.disabled = disabled;
+    button.onclick = activate;
+    const art = document.createElement('canvas');
+    art.width = art.height = 10;
+    art.setAttribute('aria-hidden', 'true');
+    const pixels = art.getContext('2d');
+    spellIcons[icon].forEach((row, y) => Array.from(row).forEach((pixel, x) => {
+      if (pixel === '.') return;
+      pixels.fillStyle = pixel === '+' ? '#fff1d8' : spells[family]?.color || SHIELD_COLOR;
+      pixels.fillRect(x + 1, y + 1, 1, 1);
+    }));
+    const title = document.createElement('strong');
+    title.textContent = name;
+    const stats = document.createElement('small');
+    stats.textContent = detail;
+    button.append(art, title, stats);
+    return button;
+  }
+
   function render() {
     if (!info || !state) return;
     const playing = state.phase === 'playing';
@@ -562,7 +931,7 @@
     if (!heardFromApp) status.textContent = 'Waiting for the Wizards 2 app to answer - its bot has to be running.';
     else if (!state && !playing) status.textContent = 'The arena is open';
     else if (state.phase === 'over') status.textContent = state.winner ? 'Winner: ' + nameOf(state.winner) + '!' : 'Nobody is left standing.';
-    else if (playing) status.textContent = (myTurn ? 'Your turn' : nameOf(state.turn) + "'s turn") + ' · ' + state.arena;
+    else if (playing) status.textContent = (myTurn ? 'Your turn' : nameOf(state.turn) + "'s turn") + ' · ' + state.arena + ' · ' + activeBiome().name;
     else status.textContent = 'The arena is open';
 
     const lobby = $('lobby');
@@ -581,48 +950,54 @@
       lobby.textContent = 'Watching - a player starts the game.';
     }
 
+    const endTurn = $('end-turn');
+    endTurn.hidden = !myTurn;
+    endTurn.disabled = waiting;
+    endTurn.onclick = () => {
+      waiting = true;
+      render();
+      send({ t: 'end' }).catch(() => { waiting = false; render(); });
+    };
     const controls = $('controls');
-    controls.innerHTML = '';
+    controls.replaceChildren();
     if (playing && myTurn) {
-      const b = document.createElement('button');
       const caster = state.wizards.find(w => w.key === me());
       const bonus = caster?.accuracy_bonus || 0;
-      if (!state.attack_used) {
-        for (const [id, spell] of Object.entries(spells)) {
-          const choice = document.createElement('button');
-          const hit = Math.min(100, Math.round(spell.chance * 100) + bonus);
-          choice.textContent = spell.name + ' · Range ' + spell.range + ' · ' + hit + '% hit, ' + spell.damage;
-          choice.className = id + (selectedSpell === id ? ' primary' : '');
-          choice.setAttribute('aria-pressed', selectedSpell === id);
-          choice.disabled = waiting;
-          choice.onclick = () => { selectedSpell = id; render(); };
-          controls.appendChild(choice);
+      const disabled = waiting || state.attack_used;
+      const hotbar = document.createElement('div');
+      hotbar.className = 'spell-hotbar';
+      hotbar.setAttribute('role', 'group');
+      hotbar.setAttribute('aria-label', 'Spells');
+      const terrainControls = {
+        fireball: ['ignite', 'Ignite ground', '3 HP on entry'],
+        freeze: ['ice', 'Freeze water', 'Crossing · 1 round'],
+      };
+      for (const [id, spell] of Object.entries(spells)) {
+        const column = document.createElement('div');
+        column.className = 'spell-column';
+        const hit = Math.min(100, Math.round(spell.chance * 100) + bonus);
+        const detail = 'R' + spell.range + ' · ' + hit + '% · ' + spell.damage.replace(' damage', ' HP');
+        column.append(spellSlot(id, id, spell.name, detail, !state.attack_used && !terrainMode && selectedSpell === id,
+          disabled, () => { selectedSpell = id; terrainMode = false; render(); }));
+        if (terrainControls[id]) {
+          const [icon, name, effect] = terrainControls[id];
+          const active = terrainMode && selectedSpell === id;
+          column.append(spellSlot(icon, id, name, effect, active, disabled,
+            () => { selectedSpell = id; terrainMode = !active; render(); }));
+        } else {
+          column.append(spellSlot('shield', 'shield', 'Shield', caster?.shielded ? 'Active' : 'Blocks one hit', null,
+            disabled || caster?.shielded, () => {
+              waiting = true;
+              render();
+              send({ t: 'shield' }).catch(() => { waiting = false; render(); });
+            }));
         }
-        const terrain = document.createElement('button');
-        terrain.textContent = terrainMode ? 'Cancel terrain cast' : 'Cast on terrain';
-        terrain.className = terrainMode ? 'primary' : '';
-        terrain.setAttribute('aria-pressed', terrainMode);
-        terrain.disabled = waiting;
-        terrain.onclick = () => { terrainMode = !terrainMode; render(); };
-        controls.appendChild(terrain);
-        const shield = document.createElement('button');
-        shield.className = 'shield';
-        const shieldActive = state.wizards.some(w => w.key === me() && w.shielded);
-        shield.textContent = shieldActive ? 'Shield active' : 'Cast Shield · Blocks 1 hit';
-        shield.disabled = waiting || shieldActive;
-        shield.onclick = () => {
-          waiting = true;
-          render();
-          send({ t: 'shield' }).catch(() => { waiting = false; render(); });
-        };
-        controls.appendChild(shield);
+        hotbar.append(column);
       }
-      b.textContent = 'End turn';
-      b.disabled = waiting;
-      b.onclick = () => { waiting = true; render(); send({ t: 'end' }).catch(() => { waiting = false; render(); }); };
-      controls.appendChild(b);
-      controls.insertAdjacentHTML('beforeend',
-        '<span>Moves: ' + state.move_points + ' &nbsp;|&nbsp; Spell: ' + (state.attack_used ? 'used' : 'ready') + ' &nbsp;|&nbsp; Accuracy: +' + bonus + '%</span>');
+      const stats = document.createElement('div');
+      stats.className = 'turn-stats';
+      stats.textContent = 'Moves: ' + state.move_points + '  ·  Spell: ' + (state.attack_used ? 'used' : 'ready') + '  ·  Accuracy: +' + bonus + '%';
+      controls.append(hotbar, stats);
     }
 
     updateHint();
@@ -674,7 +1049,7 @@
     }
     if (terrainMode) {
       const target = selectedSpell === 'freeze' ? 'Freeze water for one round' : 'Ignite ground for one round · 3 damage on entry';
-      $('hint').textContent = canCastTerrain(hover) ? target + ' · click to cast' : target + ' · choose an outlined tile';
+      $('hint').textContent = canCastTerrain(hover) ? target + ' · click to cast' : target + ' · choose a marked tile';
       return;
     }
     const foe = foeAt(hover);
@@ -687,7 +1062,7 @@
       const burn = path.filter(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'fire').length * 3;
       $('hint').textContent = path.length + ' move cost · ' + (state.move_points - path.length) + ' left after moving · Elevation ' + level + (burn ? ' · ' + burn + ' burn damage' : '');
     } else {
-      $('hint').textContent = state.attack_used ? 'Choose a reachable tile.' : 'Fireball can be blocked by cover. Freeze costs the target 1 move next turn.';
+      $('hint').textContent = state.attack_used ? 'Choose a reachable tile.' : 'Fireball can be blocked by cover. Freeze costs the target 1 move next turn. Arcane Blade targets adjacent wizards.';
     }
   }
 
@@ -740,6 +1115,10 @@
       const start = Math.max(now, route.at(-1)?.end ?? now);
       route.push({ path: last.path, start, end: start + (last.path.length - 1) * STEP_MS });
       walking.set(last.who, route);
+      for (const [index, [x, y]] of last.path.entries()) {
+        const key = x + ',' + y;
+        if (index > 0 && tileEffects.get(key)?.kind === 'ice') iceSteps.set(key, start + index * STEP_MS);
+      }
       for (const burn of last.burns || []) {
         floaters.push({ x: burn.x, y: burn.y, text: '-' + burn.damage, color: '#ff9c53', born: start + burn.step * STEP_MS });
       }
@@ -764,19 +1143,19 @@
       if (!w || !caster) return;
       const color = spells[last.spell].color;
       if (!walking.get(caster.key)?.length) directions.set(caster.key, directionBetween(caster.x, caster.y, w.x, w.y));
-      const duration = last.spell === 'fireball' ? 360 : 520;
+      const duration = last.spell === 'arcane_blade' ? 650 : last.spell === 'fireball' ? 360 : 520;
       casts.push({
         spell: last.spell, color, born: now, duration,
         from: toScreen(caster.x, caster.y), to: toScreen(w.x, w.y),
       });
       poses.set(caster.key, { action: 'cast', born: now, duration, color });
-      const impact = now + (last.spell === 'fireball' ? duration : 0);
+      const impact = now + (last.spell === 'arcane_blade' ? 360 : last.spell === 'fireball' ? duration : 0);
       if (last.blocked || last.damage) {
         const action = last.blocked ? 'shield' : w.hp <= 0 ? 'fall' : 'hit';
         poses.set(w.key, { action, born: impact, duration: 440, color: last.blocked ? SHIELD_COLOR : color });
       }
       const text = last.blocked ? 'BLOCKED' : last.damage ? '-' + last.damage : 'MISS';
-      floaters.push({ x: w.x, y: w.y, text, color: last.blocked ? SHIELD_COLOR : color, born: now + (last.spell === 'fireball' ? duration : 0) });
+      floaters.push({ x: w.x, y: w.y, text, color: last.blocked ? SHIELD_COLOR : color, born: impact });
     }
   }
 
@@ -789,6 +1168,7 @@
       const fresh = d.seq !== seenSeq;
       if (d.phase === 'playing' && state && state.phase !== 'playing') {
         walking.clear();
+        iceSteps.clear();
         directions.clear();
         poses.clear();
         casts = [];
@@ -796,10 +1176,23 @@
       }
       if (d.turn !== state?.turn || d.attack_used) terrainMode = false;
       state = d;
+      lastAmbienceFrame = -1;
       tileEffects = new Map((d.terrain || []).map(e => [e.x + ',' + e.y, e]));
       mapTiles = d.map.flatMap((row, y) => Array.from(row, (kind, x) => ({
         x, y, kind, edge: x === 0 || y === 0 || x === row.length - 1 || y === d.map.length - 1,
       }))).sort((a, b) => a.x + a.y - b.x - b.y);
+      torches = new Set();
+      if (d.arena === 'Broken Cloister') {
+        const walls = mapTiles.filter(tile => tile.kind === '#' && !tile.edge);
+        for (let i = 0; i < walls.length; i += 2) torches.add(walls[i].x + ',' + walls[i].y);
+      }
+      riverAxis = null;
+      if (d.arena === 'River Crossing') {
+        const water = tile => tile === 'w' || tile === 'i' || tile === 'b';
+        const rowWater = Array.from(d.map[5]).filter(water).length;
+        const columnWater = d.map.filter(row => water(row[5])).length;
+        riverAxis = rowWater > columnWater ? 'x' : 'y';
+      }
       turnEndsAt = Number.isFinite(d.turn_remaining_ms) ? performance.now() + d.turn_remaining_ms : null;
       updateTurnClock();
       seenSeq = d.seq;
