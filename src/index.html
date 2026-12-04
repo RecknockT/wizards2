@@ -33,7 +33,7 @@
   #end-turn { padding: 8px 17px; border-color: #b99053; background: linear-gradient(#ffdc96,#cc9d51); color: #291b11; font-weight: 800; }
   #end-turn:hover:not(:disabled) { background: #ffe3ac; }
   #controls { display: grid; justify-content: stretch; width: min(100%, 860px); margin-inline: auto; gap: 5px; }
-  .spell-hotbar { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; padding: 5px; border: 1px solid #716044; border-radius: 8px; background: #13171c; }
+  .spell-hotbar { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 5px; padding: 5px; border: 1px solid #716044; border-radius: 8px; background: #13171c; }
   .spell-column { display: grid; grid-template-rows: repeat(2, minmax(46px, auto)); gap: 5px; }
   .spell-slot { display: grid; grid-template-columns: 32px minmax(0,1fr); gap: 1px 6px; align-items: center; text-align: left; min-height: 46px; padding: 5px; border-color: #514437; background: linear-gradient(#332e33,#23262c); }
   .spell-slot[aria-pressed="true"] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
@@ -50,7 +50,8 @@
   button:hover:not(:disabled), button:focus-visible { border-color: #ffe0a1; }
   button:disabled { opacity: .52; cursor: default; }
   button.primary { border-color: #b8955b; background: #3b3021; color: #ffe0a1; }
-  button.arcane_blade { color: #e7bdff; }
+  button.arcane_blade { color: #f9c467; }
+  button.poison { color: #a8ec83; }
   button.freeze { color: #aeeaff; }
   button.fireball { color: #ffc597; }
   button.shield { color: #ffe0a1; }
@@ -68,7 +69,6 @@
     <div id="status">Summoning the arena.</div>
     <div id="turn-clock" role="timer" aria-label="Turn time remaining" hidden></div>
     <button type="button" id="end-turn" hidden>End turn</button>
-    <button type="button" id="battle-view" aria-pressed="true" hidden>Battle view</button>
     <label id="volume-control" style="display:inline-flex;align-items:center;gap:6px">Volume <input type="range" id="game-volume" min="0" max="100" value="100" style="width:68px"></label>
   </div>
   <div id="canvas-wrap"><canvas id="arena" width="1512" height="820"></canvas></div>
@@ -108,7 +108,6 @@
   let info = null, state = null, waiting = false, heardFromApp = false;
   let floaters = [], casts = [];
   const pendingHealth = new Map();
-  let battleView = !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   let battleScene = null;
   const poses = new Map();
   let hover = null;
@@ -120,12 +119,14 @@
   let turnEndsAt = null;
   let selectedSpell = 'fireball';
   let terrainMode = false;
+  let aimSpell = true;
   let tileEffects = new Map();
   const terrainReveal = new Map();
   const spells = {
     fireball: { name: 'Fireball', range: 4, chance: 0.50, damage: '8–11 damage', color: '#ff8a3d' },
     freeze: { name: 'Freeze', range: 3, chance: 0.60, damage: '5–7 damage', color: '#8fe5ff' },
-    arcane_blade: { name: 'Arcane Blade', range: 1, chance: 0.80, damage: '6–8 damage', color: '#e7bdff' },
+    arcane_blade: { name: 'Arcane Blade', range: 1, chance: 0.80, damage: '6–8 damage', color: '#f9c467' },
+    poison: { name: 'Poison Bolt', range: 3, chance: .65, damage: '3–5 damage', color: '#a8ec83' },
   };
   const walking = new Map();
   const directions = new Map();
@@ -305,6 +306,9 @@
         sweep(hit, .16, 1320, 890, .12, 'triangle');
         sweep(hit, .12, 190, 74, .21, 'square');
       }
+    } else if (spell === 'poison') {
+      sweep(at, .24, 380, 117, .18, 'triangle');
+      if (result === 'hit') sweep(hit, .29, 146, 56, .17, 'sine');
     } else if (spell === 'shield') {
       [294, 440, 587].forEach((note, i) => sweep(at + i * .055, .38, note, note * 1.015, .14, 'triangle'));
     }
@@ -330,6 +334,15 @@
     const rect = canvas.getBoundingClientRect();
     const cx = (clientX - rect.left) * (LOGICAL_W / rect.width);
     const cy = (clientY - rect.top) * (LOGICAL_H / rect.height);
+    if (terrainMode && state?.phase === 'playing') {
+      for (const wizard of state.wizards) {
+        if (wizard.hp <= 0 || wizard.key === me() || !canCastTerrain(wizard)) continue;
+        const { sx, sy } = toScreen(wizard.x, wizard.y);
+        if (Math.abs(cx - sx) <= 18 && cy >= sy - 58 && cy <= sy + 6) {
+          return { x: wizard.x, y: wizard.y };
+        }
+      }
+    }
     for (let i = mapTiles.length - 1; i >= 0; i--) {
       const { x, y, kind, edge } = mapTiles[i];
       const { sx, sy } = toScreen(x, y);
@@ -352,8 +365,8 @@
     ctx.fillStyle = color;
     ctx.fill();
   }
-  function strokeDiamond(cx, cy, color, lw) {
-    diamond(cx, cy, HALF_W, HALF_H);
+  function strokeDiamond(cx, cy, color, lw, hw = HALF_W, hh = HALF_H) {
+    diamond(cx, cy, hw, hh);
     ctx.strokeStyle = color;
     ctx.lineWidth = lw || 1;
     ctx.stroke();
@@ -704,6 +717,44 @@
   }
 
 
+  const poisonPuff = [
+    '.......12......',
+    '....1123321....',
+    '...123344321...',
+    '.112334333211..',
+    '.1233333333321.',
+    '122233332222221',
+    '.1122222222111.',
+    '...11111111....',
+  ];
+
+  function drawGasPuff(x, y, size, opacity, colors = duelEffectColors.poison) {
+    ctx.save();
+    ctx.globalAlpha *= opacity;
+    poisonPuff.forEach((row, j) => {
+      for (let col = 0; col < row.length; col++) {
+        if (row[col] === '.') continue;
+        ctx.fillStyle = colors[Number(row[col]) - 1];
+        ctx.fillRect(Math.round(x + (col - 7) * size), Math.round(y + j * size),
+          Math.ceil(size), Math.ceil(size));
+      }
+    });
+    ctx.restore();
+  }
+
+  function drawPoisonCloud(x, y, t, scale, seed) {
+    fillDiamond(x, y, '#375c2966', 44 * scale, 20 * scale);
+    for (let i = 0; i < 7; i++) {
+      const phase = (t / 1100 + i * .173 + seed * .021) % 1;
+      const px = x + (Math.sin(i * 2.4 + phase) * (27 + phase * 10)) * scale;
+      const py = y + (8 - phase * 25 + i % 3 * 4) * scale;
+      const size = (1.2 + phase * 1.25) * scale;
+      drawGasPuff(px, py, size, Math.sin(phase * Math.PI) * .75);
+      drawSpellSpark(px + (i % 3 - 1) * 12 * scale, py - 5 * scale, 3 * scale, duelEffectColors.poison[3]);
+    }
+  }
+
+
   function drawTile(x, y, tile, t, edge) {
     const { sx, sy } = toScreen(x, y);
     const variant = (x * 17 + y * 31 + x * y * 3) % 4;
@@ -748,6 +799,20 @@
         ctx.fillStyle = '#ffd66c';
         ctx.fillRect(px + 2, py - 5 - flicker, 3, 5 + flicker);
       }
+    } else if (effect?.kind === 'frost') {
+      fillDiamond(sx, sy, '#83c4e665', HALF_W - 2, HALF_H - 2);
+      for (let i = 0; i < 9; i++) {
+        const px = Math.round(sx - 31 + i * 17 % 63);
+        const py = Math.round(sy - 9 + i * 7 % 23);
+        const height = 4 + i * 11 % 10;
+        ctx.fillStyle = '#5083b9';
+        ctx.fillRect(px - 2, py - height + 2, 5, height);
+        ctx.fillStyle = '#d6f7ff';
+        ctx.fillRect(px, py - height, 2, height - 1);
+        ctx.fillRect(px - 3, py - 2, 7, 2);
+      }
+    } else if (effect?.kind === 'poison') {
+      drawPoisonCloud(sx, sy, t, 1, x * 17 + y * 31);
     }
     strokeDiamond(sx, sy, tile === 'w' ? '#70a9a875' : '#172d213d', 1);
     if (tile === 'w' || tile === 'b') {
@@ -792,6 +857,7 @@
     fireball: [[0, 0, -0.15, -0.06], [1, 1, -0.42, -0.13], [1, 1, -0.65, -0.17], [-2, 0, 0.53, 0.20], [-1, 0, 0.33, 0.13], [0, 0, 0.13, 0.06]],
     freeze: [[0, 0, 0, 0], [-1, 0, -0.28, -0.05], [-3, 0, -0.47, -0.05], [-2, 0, 0.22, 0.05], [-1, 0, 0.20, 0.04], [1, 0, 0.12, 0]],
     arcane_blade: [[0, 0, 0, 0], [0, 0, -0.24, -0.05], [0, 0, -0.4, -0.07], [0, 0, 0.24, 0.09], [0, 0, 0.12, 0.05], [0, 0, 0, 0]],
+    poison: [[0,0,0,0], [0,0,-.18,-.04], [0,0,-.35,-.06], [0,0,.25,.10], [0,0,.13,.06], [0,0,0,0]],
     shield: [[0, 0, -0.15, 0], [1, 1, -0.5, -0.1], [2, 1, -0.75, -0.12], [-1, 1, -0.34, 0.07], [0, 1, -0.18, 0.03], [0, 0, -0.09, 0]],
     hit: [
       [0, 0, 0.05, 0], [-1, 1, -0.28, -0.22], [1, 2, -0.35, -0.28],
@@ -813,6 +879,7 @@
     fireball: ['....#....', '...##....', '..##+#...', '.##++##..', '.#++++#..', '..#++#...', '...##....'],
     freeze: ['....+....', '...+#+...', '..+#++#..', '.+#++++#.', '..#++#+..', '...+#+...', '....+....'],
 
+    poison: ['...+++...','..+###+..','.+#####++.','..######.','...+##+..','....+....'],
     shield: ['.#######.', '.#+++++#.', '.#+###+#.', '..#+##+..', '..#+++#..', '...#+#...', '....#....'],
   };
   const CONJURE_RELEASE_FRAME = 3;
@@ -820,6 +887,7 @@
     fireball: [105, 135, 210, 110, 100, 95],
     freeze: [120, 145, 195, 120, 105, 90],
     arcane_blade: [90, 115, 165, 105, 105, 115],
+    poison: [110, 135, 175, 110, 100, 95],
     shield: [110, 145, 190, 140, 135, 115],
   };
 
@@ -956,21 +1024,48 @@
     return target ? target[selectedSpell] : 'unavailable';
   }
 
+  function hostileFrost(x, y) {
+    const effect = tileEffects.get(x + ',' + y);
+    return effect?.kind === 'frost' && effect.owner !== me();
+  }
+
   function routeTo(tile) {
     if (!tile) return [];
     const reachable = state.reachable;
     let point = reachable.find(([x, y]) => x === tile.x && y === tile.y);
     if (!point) return [];
     const path = [point];
-    while (point[2] > 1) {
+    while (point) {
       const [x, y, cost] = point;
+      const previousCost = cost - (hostileFrost(x, y) ? 2 : 1);
+      if (previousCost === 0) return path;
       point = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]
-        .map(([nx, ny]) => reachable.find(([rx, ry, c]) => rx === nx && ry === ny && c === cost - 1 && Math.abs(elevationAt(x, y) - elevationAt(nx, ny)) <= 1))
+        .map(([nx, ny]) => reachable.find(([rx, ry, c]) => rx === nx && ry === ny && c === previousCost && Math.abs(elevationAt(x, y) - elevationAt(nx, ny)) <= 1))
         .find(Boolean);
-      path.unshift(point);
+      if (point) path.unshift(point);
     }
-    return path;
+    return [];
   }
+
+
+  function projectedAttacks(tile) {
+    if (!tile || state.attack_used || !aimSpell) return [];
+    const projected = state.move_targets?.find(([x, y]) => x === tile.x && y === tile.y);
+    if (!projected) return [];
+    const spell = Object.keys(spells).indexOf(selectedSpell);
+    return projected[2].flatMap(([index, rolls]) => {
+      const foe = state.wizards[index];
+      return foe && rolls[spell] ? [{ foe, roll: rolls[spell] }] : [];
+    });
+  }
+
+  function routeHazardDamage(path) {
+    return path.reduce((sum, [x, y]) => {
+      const kind = tileEffects.get(x + ',' + y)?.kind;
+      return sum + (kind === 'fire' ? 3 : kind === 'poison' ? 2 : 0);
+    }, 0);
+  }
+
 
   function trace(from, to, color, dashed = false) {
     ctx.save();
@@ -1014,9 +1109,16 @@
         ctx.globalAlpha = 1;
       }
       if (myTurn) {
-        for (const [x, y] of routeTo(hover)) {
+        const route = routeTo(hover);
+        for (const [x, y] of route) {
           const { sx, sy } = toScreen(x, y);
           strokeDiamond(sx, sy, '#c1ffbd', 3);
+        }
+        const mover = state.wizards.find(w => w.key === me());
+        if (route.length && mover && routeHazardDamage(route) < mover.hp) {
+          for (const { foe } of projectedAttacks(hover)) {
+            trace(toScreen(hover.x, hover.y), toScreen(foe.x, foe.y), spells[selectedSpell].color, true);
+          }
         }
       }
     }
@@ -1024,7 +1126,14 @@
     // Attackable foes: red pulse on their tile.
     if (playing && state.turn === me() && terrainMode && !state.attack_used) {
       const color = spells[selectedSpell].color;
-      for (const [x, y] of state.terrain_targets?.[selectedSpell] || []) {
+      const terrainTargets = state.terrain_targets?.[selectedSpell] || [];
+      const aimed = terrainTargets.find(([x, y]) => hover?.x === x && hover?.y === y);
+      for (const [x, y] of aimed?.[2] || []) {
+        const { sx, sy } = toScreen(x, y);
+        fillDiamond(sx, sy, color + '43', HALF_W - 6, HALF_H - 4);
+        strokeDiamond(sx, sy, color + 'a0', 2);
+      }
+      for (const [x, y] of terrainTargets) {
         const { sx, sy } = toScreen(x, y);
         if (hover?.x === x && hover?.y === y) {
           fillDiamond(sx, sy, color + '66', HALF_W - 8, HALF_H - 5);
@@ -1046,7 +1155,7 @@
         }
       }
     }
-    if (playing && state.turn === me() && !terrainMode && !state.attack_used) {
+    if (playing && state.turn === me() && !terrainMode && aimSpell && !state.attack_used) {
       const phase = t * 0.005;
       const caster = state.wizards.find(w => w.key === me());
       const spell = spells[selectedSpell];
@@ -1153,6 +1262,8 @@
       if (!health?.length) pendingHealth.delete(w.key);
       drawHpBar(sx, sy, health?.[0]?.before ?? w.hp, MAX_HP);
       if (w.chilled && !dead) strokeDiamond(sx, sy, spells.freeze.color, 3);
+      if (w.poison_turns && !dead) drawStatusBadge(sx + 38, sy - 27, 'poison');
+      if (w.burning && !dead) drawStatusBadge(sx - 38, sy - 27, 'fireball');
       if (state.phase !== 'lobby') {
         ctx.font = 'bold 13px ui-monospace, monospace';
         ctx.textAlign = 'center';
@@ -1192,6 +1303,7 @@
     fireball: ['#a03531', '#ff7d34', '#ffe9a1'],
     freeze: ['#467ab6', '#8de4fa', '#ecffff'],
     arcane_blade: ['#8e4e25', '#e89235', '#fff8cd'],
+    poison: ['#397344', '#81d974', '#ceffa4'],
     shield: ['#9a6042', '#eab15a', '#fff0ad'],
   };
 
@@ -1274,9 +1386,22 @@
   }
 
 
+  function drawSteam(x, y, elapsed, scale) {
+    const colors = ['#434653','#737b88','#c6ccd1','#f6eee0'];
+    for (let i = 0; i < 7; i++) {
+      const age = (elapsed - i * 23) / 630;
+      if (age <= 0 || age >= 1) continue;
+      const drift = Math.sin(i * 4.1) * (5 + age * 24);
+      drawGasPuff(x + drift * scale, y - age * 57 * scale,
+        (.65 + age * .92) * scale, Math.sin(age * Math.PI) * .82, colors);
+    }
+  }
+
+
   function drawSpellEffect(cast, now) {
     const elapsed = now - cast.born;
     if (elapsed < 0) return;
+    if (cast.steam) { drawSteam(cast.to.sx, cast.to.sy, elapsed, 1); return; }
     const progress = Math.min(1, elapsed / cast.duration);
     const frame = Math.floor(elapsed / 65);
     const colors = effectPalettes[cast.spell];
@@ -1329,7 +1454,7 @@
   function queueSpellEffect(spell, source, target, born, ground = false, blocked = false) {
     const from = toScreen(source.x, source.y);
     const to = toScreen(target.x, target.y);
-    if (spell === 'fireball' || spell === 'freeze' || spell === 'arcane_blade') {
+    if (spell === 'fireball' || spell === 'freeze' || spell === 'arcane_blade' || spell === 'poison') {
       const { mirror, back } = directionBetween(source.x, source.y, target.x, target.y);
       const wizard = state.wizards.indexOf(source);
       const gem = staffGemOffset(wizard, spell, CONJURE_RELEASE_FRAME, mirror, back);
@@ -1337,7 +1462,7 @@
       from.sy += 28 + gem.y;
     }
     const distance = Math.abs(source.x - target.x) + Math.abs(source.y - target.y);
-    const travel = spell === 'fireball' ? Math.min(320, 100 + 74 * Math.max(0, distance - 1)) : spell === 'arcane_blade' ? 230 : spell === 'freeze' ? (ground ? 0 : 240) : 0;
+    const travel = spell === 'fireball' ? Math.min(320, 100 + 74 * Math.max(0, distance - 1)) : spell === 'arcane_blade' ? 230 : spell === 'freeze' ? 240 : spell === 'poison' ? 265 : 0;
     const duration = travel + (spell === 'freeze' ? 660 : 420);
     casts.push({ spell, born, duration, travel, from, to, ground, blocked });
     return born + travel;
@@ -1347,7 +1472,7 @@
 
   function currentBattle(t) {
     const scene = battleScene;
-    return battleView && scene && t >= scene.pose.born && t < scene.impact + BATTLE_AFTERMATH_MS ? scene : null;
+    return scene && t >= scene.pose.born && t < scene.impact + BATTLE_AFTERMATH_MS ? scene : null;
   }
 
   function duelWizard(wizard, position = [wizard.x, wizard.y], hp = wizard.hp) {
@@ -1411,6 +1536,7 @@
         }
       }
     }
+    if (wizard.effect === 'poison') drawPoisonCloud(x + width / 2, bottom - 139, t, 1.7, wizard.index);
     if (ice || wizard.effect === 'fire') {
       ctx.fillStyle = ice ? '#aff0fa96' : '#a9432384';
       ctx.fillRect(x, surface + 8, width, bottom - surface);
@@ -1478,19 +1604,36 @@
       '...........2.........1........',
     ],
     arcane_blade: [
-      '.......23........................',
-      '......2343.......................',
-      '.....23.342......................',
-      '.....2...32......................',
-      '......2.343333333333333332.......',
-      '..22334444444444444444444444332..',
-      '.23444433333333333333333334444443',
-      '..22334444444444444444444444332..',
-      '......2.343333333333333332.......',
-      '.....2...32......................',
-      '.....23.342......................',
-      '......2343.......................',
-      '.......23........................',
+      '.............................................',
+      '..........3..................................',
+      '.........111.................................',
+      '........14441................................',
+      '........133311...............................',
+      '.........144411111111111111..................',
+      '..22......222222444444444441111111111........',
+      '.33111111113553332333323333233332333314441...',
+      '444233333333666344344443444434444344444444441',
+      '.33111111112552223222232222322223222221111...',
+      '..22......222222222222222221111111111........',
+      '.........122211111111111111..................',
+      '........133311...............................',
+      '........12221................................',
+      '.........111.................................',
+      '..........2..................................',
+      '.............................................',
+    ],
+    poison: [
+      '......................2........',
+      '..............2....122321......',
+      '.....1......12....12344321.....',
+      '.........12...1122344433321....',
+      '...2.......12233444333344321...',
+      '......122233344443332223344321.',
+      '..12.....1223334443332334444321',
+      '.....122...112233344433344321..',
+      '...2.....12.....1223333321.....',
+      '.............2......1221.......',
+      '......1....................2...',
     ],
     shield: [
       '............4............',
@@ -1520,7 +1663,8 @@
   const duelEffectColors = {
     fireball: ['#9b3527', '#ef5b24', '#ff9c36', '#fff2b6'],
     freeze: ['#265a9a', '#49a8e6', '#9deaff', '#efffff'],
-    arcane_blade: ['#8e4e25', '#e89235', '#ffd16c', '#fff8cd'],
+    arcane_blade: ['#654030', '#c98242', '#f9c467', '#fff5cb', '#854597', '#e6affd'],
+    poison: ['#274d3b', '#4d9a55', '#91e66f', '#e1ffad'],
     shield: ['#754731', '#c98432', '#ffce65', '#fff4b8'],
   };
 
@@ -1640,7 +1784,7 @@
       const flight = elapsed / (scene.impact - release);
       const headX = from.sx + (to.sx - from.sx) * flight;
       const headY = from.sy + (to.sy - from.sy) * flight - (fire ? Math.sin(flight * Math.PI) * 38 : 0);
-      const size = blade ? 6 : fire ? 5 : 4;
+      const size = blade ? 5 : fire ? 5 : 4;
       drawSpellSprite(scene.spell, headX - 31, headY, size);
       for (let i = 0; i < 14; i++) {
         const trail = Math.min(Math.max(32, flight * (to.sx - from.sx)), 24 + i * 13);
@@ -1679,6 +1823,8 @@
         drawSpellSpark(to.sx + Math.cos(angle) * radius, to.sy + 96 + Math.sin(angle) * radius * .24,
           12 - contact * 7, colors[i % 3]);
       }
+    } else if (hit && scene.spell === 'poison') {
+      drawPoisonCloud(to.sx, to.sy + 75, now, 2.2, 0);
     } else if (hit && blade) {
       for (let i = 0; i < 16; i++) {
         drawSpellSpark(to.sx - 67 + i * 9, to.sy + 56 - i * 8, 13 - contact * 8, colors[i % 4 ? 2 : 1]);
@@ -1696,6 +1842,155 @@
 
   let duelSpriteCanvas;
 
+  const diePhi = (1 + Math.sqrt(5)) / 2;
+  const dieVertices = [
+    [-1, diePhi, 0], [1, diePhi, 0], [-1, -diePhi, 0], [1, -diePhi, 0],
+    [0, -1, diePhi], [0, 1, diePhi], [0, -1, -diePhi], [0, 1, -diePhi],
+    [diePhi, 0, -1], [diePhi, 0, 1], [-diePhi, 0, -1], [-diePhi, 0, 1],
+  ];
+  const dieFaces = [
+    [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+    [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+    [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+    [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1],
+  ];
+
+  function guaranteedHitRoll(chance) {
+    return 21 - Math.floor(chance / 5);
+  }
+
+
+  function drawCombatDie(scene, x, y, time) {
+    const rolling = time < scene.impact;
+    const progress = Math.max(0, Math.min(1, (time - scene.pose.born) / (scene.impact - scene.pose.born)));
+    const spin = (1 - (1 - progress) ** 2) * Math.PI * 2;
+    const yaw = spin * 2 + .17;
+    const pitch = spin * 3 - .2;
+    const settledFor = Math.max(0, time - scene.impact);
+    const settle = rolling ? 0 : Math.sin(Math.min(1, settledFor / 170) * Math.PI) * 5;
+    const bounce = rolling ? Math.abs(Math.sin(spin * 1.45)) * 21 * (1 - progress) : 0;
+    const radius = 27 + settle;
+    const points = dieVertices.map(([vx, vy, vz]) => {
+      const dx = vx * Math.cos(yaw) + vz * Math.sin(yaw);
+      const z = -vx * Math.sin(yaw) + vz * Math.cos(yaw);
+      const dy = vy * Math.cos(pitch) - z * Math.sin(pitch);
+      const dz = vy * Math.sin(pitch) + z * Math.cos(pitch);
+      return { x: 2 * Math.round((x + dx * radius) / 2), y: 2 * Math.round((y - bounce + dy * radius) / 2), z: dz };
+    });
+    const faces = dieFaces.map(face => {
+      const corners = face.map(i => points[i]);
+      return { corners, z: corners.reduce((sum, p) => sum + p.z, 0) / 3 };
+    }).sort((a, b) => a.z - b.z);
+
+    ctx.save();
+    const gold = !rolling && scene.critical && !scene.blocked;
+    const colors = gold ? ['#78502b', '#ab763a', '#d1a357', '#efc984']
+      : ['#211b32', '#37274c', '#533b70', '#735393'];
+    for (const { corners, z } of faces) {
+      if (z < 0) continue;
+      const [a, b, c] = corners;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineTo(c.x, c.y);
+      ctx.closePath();
+      ctx.fillStyle = colors[Math.min(3, Math.floor(z * 2.6))];
+      ctx.fill();
+      ctx.strokeStyle = gold ? '#f4d77c' : '#a184c3';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    const face = rolling ? 1 + (Math.floor(progress * 59) * 7 + 2) % 20 : scene.die;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold ' + (rolling ? 26 : 35) + 'px ui-monospace, monospace';
+    ctx.strokeStyle = '#171321';
+    ctx.lineWidth = 5;
+    ctx.strokeText(String(face), x, y - bounce + 1);
+    ctx.fillStyle = gold ? '#fff2ae' : '#fff5e4';
+    ctx.fillText(String(face), x, y - bounce + 1);
+    if (gold && settledFor < 440) {
+      for (let i = 0; i < 8; i++) {
+        const a = i * Math.PI / 4;
+        const distance = 47 + settledFor * .055;
+        drawSpellSpark(x + Math.cos(a) * distance, y + Math.sin(a) * distance, 5, '#fff0a0');
+      }
+    }
+    ctx.restore();
+  }
+
+
+  function drawSpreadingGround(scene, x, y, time) {
+    const elapsed = time - scene.impact;
+    const fire = scene.spell === 'fireball' || scene.ground.explosion;
+    const frost = scene.spell === 'freeze';
+    const colors = duelEffectColors[fire ? 'fireball' : scene.spell];
+    const spread = Math.min(1, elapsed / 650);
+    const reach = Math.min(230, 70 + scene.ground.tileCount * 17);
+    const width = 14 + (1 - (1 - spread) ** 2) * reach;
+    if (scene.ground.explosion && elapsed < 460) {
+      const wave = elapsed / 460;
+      ctx.save();
+      ctx.globalAlpha *= 1 - wave;
+      for (let i = 0; i < 34; i++) {
+        const angle = i * Math.PI * 2 / 34;
+        const radius = 18 + wave * reach;
+        drawSpellSpark(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius * .3 - wave * (i % 5) * 8,
+          5 + i % 4, colors[i % 4]);
+      }
+      ctx.restore();
+    }
+
+    // Work from the back edge forward so the low puffs overlap like a single pool.
+    for (let band = -3; band <= 3; band++) {
+      const edge = 1 - Math.abs(band) * .17;
+      const sy = y + band * (3 + spread * 4);
+      for (let i = -7; i <= 7; i++) {
+        const distance = Math.abs(i) / 7;
+        const noise = Math.sin(i * 8 + band * 5);
+        const delay = distance * (410 + Math.abs(band) * 42) + (noise + 1) * 46;
+        if (elapsed < delay) continue;
+        const growth = Math.min(1, (elapsed - delay) / 190);
+        const sx = x + (i / 7 * width * edge) + noise * (4 + spread * 5);
+        const step = Math.floor(time / 76) + i * 7 + band * 11;
+        if (frost) {
+          const height = Math.round(growth * (9 + (i + 7 + band * band) % 5 * 7));
+          for (let row = 0; row < height; row += 3) {
+            const column = Math.max(2, 10 - Math.floor(row / 3));
+            const px = Math.round(sx - column / 2 + row * noise * .12);
+            ctx.fillStyle = colors[0];
+            ctx.fillRect(px, Math.round(sy - row), column, 3);
+            ctx.fillStyle = colors[row % 9 === 0 ? 3 : 2];
+            ctx.fillRect(px + 1, Math.round(sy - row), Math.max(1, column / 2), 2);
+          }
+          continue;
+        }
+        if (!fire) {
+          const drift = Math.sin(time / 215 + noise * 4) * 8 * growth;
+          drawGasPuff(sx + drift, sy - 13 * growth, (1 + growth * 1.4) * edge, growth * .48);
+          continue;
+        }
+        const rhythm = .62 + .38 * Math.sin(step * .91 + noise);
+        const height = growth * (11 + rhythm * 25) * edge;
+        for (let row = 0; row < height; row += 3) {
+          const flameWidth = Math.max(2, 14 - Math.floor(row / 3));
+          const bend = Math.round(Math.sin(step + row / 8) * row * .24);
+          ctx.fillStyle = colors[row < height * .35 ? 2 : row < height * .78 ? 1 : 0];
+          ctx.fillRect(Math.round(sx + bend - flameWidth / 2), Math.round(sy - row), flameWidth, 3);
+          if (row < height * .28) {
+            ctx.fillStyle = colors[3];
+            ctx.fillRect(Math.round(sx + bend - 1), Math.round(sy - row), 3, 3);
+          }
+        }
+        if (growth > .45 && Math.abs(step % 5) === 0) {
+          drawSpellSpark(sx + noise * 6, sy - height - 8, 3, colors[2]);
+        }
+      }
+    }
+  }
+
+
   function drawBattleScene(t) {
     const scene = currentBattle(t);
     if (!scene) return;
@@ -1703,7 +1998,7 @@
     const left = 34, top = 34, width = LOGICAL_W - 68, height = LOGICAL_H - 68;
     const y = top + height - 140;
     const near = scene.spell === 'arcane_blade';
-    const solo = scene.spell === 'shield';
+    const solo = scene.spell === 'shield' || scene.ground;
     const attacker = LOGICAL_W / 2 - (solo ? 0 : near ? 145 : 330);
     const defender = LOGICAL_W / 2 + (near ? 145 : 330);
     const landed = t >= scene.impact;
@@ -1803,15 +2098,31 @@
     character(scene.caster, attacker, attackerY, false, poseFrame < 0 ? 'idle' : scene.spell,
       poseFrame < 0 ? Math.floor(elapsed / 145) % POSES.idle.length : poseFrame, scene.pose.color);
     if (solo) {
-      if (landed) drawHeraldicShield(attacker, attackerY - 122, t - scene.impact, progress);
+      if (scene.ground) {
+        const x = attacker + 212;
+        const y = attackerY + 8;
+        if (landed) {
+          if (scene.ground.tileCount) drawSpreadingGround(scene, x, y, t);
+          if (scene.ground.steam) drawSteam(x + (scene.ground.tileCount ? 38 : 0), y, t - scene.impact, 2.9);
+        } else {
+          const gem = staffGemOffset(scene.caster.index, scene.spell, CONJURE_RELEASE_FRAME, false, false, duelScale);
+          drawDuelSpell(scene, { sx: attacker + gem.x, sy: attackerY + gem.y },
+            { sx: x, sy: y - 14 }, t, progress);
+        }
+      } else if (landed) {
+        drawHeraldicShield(attacker, attackerY - 122, t - scene.impact, progress);
+      }
       drawDuelHud(scene.caster, left + 26, top + 22, scene.caster.hp);
       ctx.fillStyle = '#151922';
       ctx.fillRect(split - 128, top + 23, 256, 56);
-      ctx.fillStyle = duelEffectColors.shield[3];
+      ctx.fillStyle = duelEffectColors[scene.spell][3];
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = 'bold 24px ui-monospace, monospace';
-      ctx.fillText('SHIELD', split, top + 51);
+      const title = scene.ground?.explosion && landed ? 'TOXIC EXPLOSION'
+        : scene.ground ? (scene.spell === 'fireball' ? 'IGNITE GROUND'
+          : scene.spell === 'freeze' ? 'FREEZE TERRAIN' : 'POISON CLOUD') : 'SHIELD';
+      ctx.fillText(title, split, top + 51);
       ctx.restore();
       return;
     }
@@ -1821,13 +2132,13 @@
     character(scene.target, defender + recoil, defenderY, true, reacts ? reaction : 'idle', reacts ? reactionFrame : Math.floor(elapsed / 145 + 2) % POSES.idle.length, scene.blocked ? SHIELD_COLOR : null);
 
     const from = { sx: attacker + 35, sy: attackerY - 120 };
-    if (scene.spell === 'fireball' || scene.spell === 'freeze' || scene.spell === 'arcane_blade') {
+    if (scene.spell === 'fireball' || scene.spell === 'freeze' || scene.spell === 'arcane_blade' || scene.spell === 'poison') {
       const gem = staffGemOffset(scene.caster.index, scene.spell, CONJURE_RELEASE_FRAME, false, false, duelScale);
       from.sx = attacker + gem.x;
       from.sy = attackerY + gem.y;
     }
     if (scene.spell === 'arcane_blade' && !landed && t < scene.pose.release) {
-      drawSpectralBlade(from.sx - 31, from.sy, 6, false, scene.pose, t);
+      drawSpectralBlade(from.sx - 31, from.sy, 5, false, scene.pose, t);
     }
     const missed = !scene.blocked && !scene.damage;
     const to = { sx: defender + (missed ? 108 : recoil), sy: defenderY - (missed ? 202 : 118) };
@@ -1845,9 +2156,28 @@
     ctx.fillText(spells[scene.spell].name.toUpperCase(), split, top + 51);
     if (landed) {
       ctx.fillStyle = '#151922';
-      ctx.fillRect(split - 96, top + 94, 192, 41);
-      ctx.fillStyle = scene.blocked ? SHIELD_COLOR : scene.damage ? effectPalettes[scene.spell][2] : '#ddd5ca';
-      ctx.fillText(scene.blocked ? 'BLOCKED' : scene.damage ? '-' + scene.damage + ' HP' : 'MISS', split, top + 114);
+      ctx.fillRect(split - 155, top + 94, 310, 68);
+      const result = scene.blocked ? 'BLOCKED' : scene.critical ? 'CRITICAL · -' + scene.damage + ' HP'
+        : scene.damage ? 'HIT · -' + scene.damage + ' HP' : 'MISS';
+      ctx.fillStyle = scene.blocked ? SHIELD_COLOR : scene.critical ? '#ffdfa1'
+        : scene.damage ? duelEffectColors[scene.spell][2] : '#ddd5ca';
+      ctx.fillText(result, split, top + 114);
+      if (scene.heightBonus) {
+        ctx.font = 'bold 17px ui-monospace, monospace';
+        ctx.fillText('HIGH GROUND', split, top + 145);
+      }
+    }
+    if (scene.die) {
+      drawCombatDie(scene, split, top + 218, t);
+      if (Number.isFinite(scene.hitChance)) {
+        ctx.fillStyle = '#151922';
+        ctx.fillRect(split - 79, top + 275, 158, 30);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold 15px ui-monospace, monospace';
+        ctx.fillStyle = '#f9e6c9';
+        ctx.fillText('TO HIT: ' + guaranteedHitRoll(scene.hitChance) + '+', split, top + 290);
+      }
     }
     ctx.restore();
   }
@@ -1855,11 +2185,34 @@
   const spellIcons = {
     fireball: ['.....#..','....##..','...#++..','..#++#..','..#++##.','.#++++#.','.#++++#.','..####..'],
     freeze: ['...+....','.#.+.#..','..#+#...','++++++++','..#+#...','.#.+.#..','...+....','........'],
-    arcane_blade: ['......##','.....#+#','....#+#.','...#+#..','..#+#...','##+#....','.+#.....','+#.#....'],
+    arcane_blade: ['......##','.....++#','....++#.','...++#..','##++#...','.###....','.#.#....','#.......'],
     ignite: ['....#...','...#+...','..#++#..','..#++#..','...##...','...++...','########','.++++++.'],
     ice: ['...+....','.#.+.#..','..#+#...','...+....','...+....','..#.#...','.#+++#..','..###...'],
+    poison: ['....#...','...#+#..','..#+++#.','.#++++#.','.#++++#.','..####..','..#.....','........'],
+    cloud: ['........','..##....','.#++###.','##++++##','.##++##.','...##...','........','........'],
     shield: ['.######.','.#++++#.','.#+##+#.','.#+##+#.','.#++++#.','..#++#..','...##...','........'],
   };
+
+  function drawStatusBadge(x, y, kind) {
+    const color = spells[kind].color;
+    const highlight = kind === 'poison' ? '#e8ffc2' : '#fff0a1';
+    const left = Math.round(x) - 11;
+    const top = Math.round(y) - 11;
+    ctx.fillStyle = '#22171a';
+    ctx.fillRect(left, top + 2, 22, 18);
+    ctx.fillRect(left + 2, top, 18, 22);
+    ctx.fillStyle = color;
+    ctx.fillRect(left + 3, top + 1, 16, 2);
+    ctx.fillRect(left + 3, top + 19, 16, 2);
+    spellIcons[kind].forEach((row, j) => {
+      for (let i = 0; i < row.length; i++) {
+        if (row[i] === '.') continue;
+        ctx.fillStyle = row[i] === '+' ? highlight : color;
+        ctx.fillRect(left + 3 + i * 2, top + 3 + j * 2, 2, 2);
+      }
+    });
+  }
+
 
   function spellSlot(icon, family, name, detail, active, disabled, activate) {
     const button = document.createElement('button');
@@ -1896,6 +2249,13 @@
     else if (playing) status.textContent = (myTurn ? 'Your turn' : nameOf(state.turn) + "'s turn") + ' · ' + state.arena + ' · ' + activeBiome().name;
     else status.textContent = 'The arena is open';
 
+    const player = playing ? state.wizards.find(w => w.key === me() && w.hp > 0) : null;
+    if (player?.burning) status.textContent += ' · Burning (3 HP next turn)';
+    if (player?.poison_turns) {
+      const turns = player.poison_turns;
+      status.textContent += ' · Poisoned (2 HP/turn · ' + turns + (turns === 1 ? ' turn left)' : ' turns left)');
+    }
+
     const lobby = $('lobby');
     lobby.innerHTML = '';
     if (myRole() === 'player' && players().length >= 2 && !playing) {
@@ -1912,13 +2272,6 @@
       lobby.textContent = 'Watching - a player starts the game.';
     }
 
-    const battleToggle = $('battle-view');
-    battleToggle.hidden = !playing;
-    battleToggle.setAttribute('aria-pressed', battleView);
-    battleToggle.onclick = () => {
-      battleView = !battleView;
-      render();
-    };
     const endTurn = $('end-turn');
     endTurn.hidden = !myTurn;
     endTurn.disabled = waiting;
@@ -1938,21 +2291,24 @@
       hotbar.setAttribute('role', 'group');
       hotbar.setAttribute('aria-label', 'Spells');
       const terrainControls = {
-        fireball: ['ignite', 'Ignite ground', '3 HP on entry'],
-        freeze: ['ice', 'Freeze water', 'Crossing · 1 round'],
+        fireball: ['ignite', 'Ignite ground', '5 tiles max · 2 rounds · 3 HP on entry'],
+        freeze: ['ice', 'Freeze Terrain', 'Ice crossing · hostile frost costs +1 move'],
+        poison: ['cloud', 'Poison Cloud', '5 tiles max · 2 rounds · Poisons on entry'],
       };
       for (const [id, spell] of Object.entries(spells)) {
         const column = document.createElement('div');
         column.className = 'spell-column';
-        const hit = Math.min(100, Math.round(spell.chance * 100) + bonus);
-        const detail = 'R' + spell.range + ' · ' + hit + '% · ' + spell.damage.replace(' damage', ' HP');
-        column.append(spellSlot(id, id, spell.name, detail, !state.attack_used && !terrainMode && selectedSpell === id,
-          disabled, () => { selectedSpell = id; terrainMode = false; render(); }));
+        const chance = Math.min(95, Math.round(spell.chance * 100) + bonus);
+        const hit = guaranteedHitRoll(chance);
+        const detail = 'R' + spell.range + ' · d20 ' + hit + '+ · ' + spell.damage.replace(' damage', ' HP')
+          + (id === 'poison' ? ' + poison' : '');
+        column.append(spellSlot(id, id, spell.name, detail, !state.attack_used && !terrainMode && aimSpell && selectedSpell === id,
+          disabled, () => { selectedSpell = id; terrainMode = false; aimSpell = true; render(); }));
         if (terrainControls[id]) {
           const [icon, name, effect] = terrainControls[id];
           const active = terrainMode && selectedSpell === id;
           column.append(spellSlot(icon, id, name, effect, active, disabled,
-            () => { selectedSpell = id; terrainMode = !active; render(); }));
+            () => { selectedSpell = id; terrainMode = !active; aimSpell = !active; render(); }));
         } else {
           const charges = caster?.shield_charges ?? 0;
           const shieldText = caster?.shielded ? 'Active · ' + charges + ' left'
@@ -1990,13 +2346,30 @@
       case 'tie': return 'A tie! ' + l.who.map(nameOf).join(' and ') + ' roll again';
       case 'move': {
         const damage = (l.burns || []).reduce((sum, burn) => sum + burn.damage, 0);
-        return nameOf(l.who) + ' moves (' + l.x + ',' + l.y + '), cost ' + l.cost + (damage ? ' · takes ' + damage + ' burn damage' : '');
+        return nameOf(l.who) + ' moves (' + l.x + ',' + l.y + '), cost ' + l.cost + (damage ? ' · takes ' + damage + ' terrain damage' : '') + (l.poisoned ? ' · poisoned' : '');
       }
-      case 'terrain': return nameOf(l.by) + (l.spell === 'freeze' ? ' freezes a water tile' : ' sets a tile on fire');
+      case 'terrain': {
+        const cast = nameOf(l.by) + (l.explosion ? ' ignites a toxic explosion across ' + l.tiles.length + ' tiles'
+          : l.spell === 'freeze' ? ' freezes ' + (l.tiles?.length || 1) + ' tiles'
+          : (l.spell === 'poison' ? ' spreads poison over ' : ' ignites ') + (l.tiles?.length || 1) + ' tiles');
+        const victims = Array.isArray(l.affected) ? l.affected : l.affected ? [l.affected] : [];
+        const steam = l.neutralized?.length ? ' · steam on ' + l.neutralized.length + ' tiles' : '';
+        return cast + steam + victims.map(hit => ' · ' + nameOf(hit.who) + ' takes ' + hit.damage
+          + (hit.poisoned ? ' poison damage and is poisoned' : l.spell === 'freeze' ? ' frost damage' : ' burn damage')).join('');
+      }
+      case 'burn_tick': return nameOf(l.who) + ' takes ' + l.damage + ' burn damage at turn start';
+      case 'poison_tick': return nameOf(l.who) + ' takes ' + l.damage + ' poison damage';
       case 'shield': return nameOf(l.who) + ' casts Shield';
-      case 'attack':
-        if (l.blocked) return nameOf(l.target) + ' blocks ' + spells[l.spell].name + ' with Shield';
-        return nameOf(l.by) + ' casts ' + spells[l.spell].name + ' on ' + nameOf(l.target) + (l.damage ? ' for ' + l.damage : ' and misses') + (l.chilled ? ' · loses 1 move next turn' : '');
+      case 'attack': {
+        const needed = Number.isFinite(l.hit_chance) ? ' / needs ' + guaranteedHitRoll(l.hit_chance) + '+' : '';
+        const roll = l.die ? ' · d20 ' + l.die + needed : '';
+        const edge = l.edge_roll ? ' · accuracy check ' + l.edge_roll + '/5 (needs ' + l.edge_needed + ' or lower): '
+          + (l.edge_roll <= l.edge_needed ? 'passed' : 'failed') : '';
+        if (l.blocked) return nameOf(l.target) + ' blocks ' + spells[l.spell].name + ' with Shield' + roll + edge;
+        return nameOf(l.by) + ' casts ' + spells[l.spell].name + ' on ' + nameOf(l.target)
+          + (l.damage ? (l.critical ? ' · critical hit for ' : ' · hits for ') + l.damage : ' · misses')
+          + roll + edge + (l.chilled ? ' · loses 1 move next turn' : '') + (l.poisoned ? ' · poisoned for 2 turns' : '');
+      }
       case 'down': return nameOf(l.who) + ' falls!';
       case 'end': return nameOf(l.who) + ' ends the turn';
       case 'skip': return nameOf(l.who) + ' took too long';
@@ -2020,19 +2393,54 @@
       return;
     }
     if (terrainMode) {
-      const target = selectedSpell === 'freeze' ? 'Freeze water for one round' : 'Ignite ground for one round · 3 damage on entry';
-      $('hint').textContent = canCastTerrain(hover) ? target + ' · click to cast' : target + ' · choose a marked tile';
+      const target = selectedSpell === 'freeze' ? 'Freeze Terrain · 2 rounds · ice bridges and hostile frost'
+        : selectedSpell === 'poison' ? 'Poison Cloud · 2 damage on contact and next turn'
+        : 'Ignite Ground · 3 damage on contact and next turn';
+      const marked = state.terrain_targets?.[selectedSpell]?.find(([x, y]) => x === hover?.x && y === hover?.y);
+      const footprint = marked?.[2];
+      const explosion = marked?.[3];
+      const steam = marked?.[4]?.length || 0;
+      const rivals = state.wizards.filter(w => w.hp > 0 && (explosion || w.key !== me())
+        && footprint?.some(([x, y]) => x === w.x && y === w.y));
+      const exposure = rivals.map(w => {
+        const canceled = marked?.[4]?.some(([x, y]) => x === w.x && y === w.y);
+        const damage = selectedSpell === 'freeze' ? '2 frost damage' : canceled ? '3 fire damage'
+          : explosion ? '6 now + 3 next turn' : selectedSpell === 'poison' ? '2 now + 2 next turn' : '3 now + 3 next turn';
+        return ' · ' + (w.key === me() ? 'you' : nameOf(w.key)) + ': ' + damage;
+      }).join('');
+      const preview = (explosion ? 'Toxic explosion · ' + footprint.length + ' tiles' : target)
+        + (steam ? ' · neutralizes ' + steam + (steam === 1 ? ' tile' : ' tiles') : '');
+      $('hint').textContent = canCastTerrain(hover) ? preview + exposure + ' · click to cast' : target + ' · choose a marked tile';
       return;
     }
     const foe = foeAt(hover);
     const path = routeTo(hover);
-    if (foe) {
+    if (foe && aimSpell) {
       const reason = targetReason(foe);
-      $('hint').textContent = spells[selectedSpell].name + ' → ' + nameOf(foe.key) + ' · ' + (reason || 'click to cast');
+      const target = state.targets?.find(entry => entry.key === foe.key);
+      const elevation = target?.height_bonus || 0;
+      const accuracy = state.wizards.find(w => w.key === me())?.accuracy_bonus || 0;
+      const baseChance = Math.round(spells[selectedSpell].chance * 100) + accuracy;
+      const chance = Math.min(95, baseChance + elevation);
+      const needed = guaranteedHitRoll(chance);
+      const borderline = chance % 5 ? ' · ' + (needed - 1) + ' may hit with accuracy bonus' : '';
+      const easierBy = guaranteedHitRoll(Math.min(95, baseChance)) - needed;
+      const odds = 'd20 ' + needed + '+ to hit' + borderline + ' · 20 crit'
+        + (easierBy ? ' · high ground lowers target by ' + easierBy : '');
+      $('hint').textContent = spells[selectedSpell].name + ' → ' + nameOf(foe.key) + ' · ' + (reason || odds);
     } else if (path.length) {
       const level = elevationAt(hover.x, hover.y);
-      const burn = path.filter(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'fire').length * 3;
-      $('hint').textContent = path.length + ' move cost · ' + (state.move_points - path.length) + ' left after moving · Elevation ' + level + (burn ? ' · ' + burn + ' burn damage' : '');
+      const burn = routeHazardDamage(path);
+      const mover = state.wizards.find(w => w.key === me());
+      const attacks = projectedAttacks(hover);
+      const gas = path.some(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'poison');
+      const forecast = state.attack_used || !aimSpell ? '' : burn >= mover.hp ? ' · lethal route'
+        : ' · From here, ' + spells[selectedSpell].name + ': ' + (attacks.length
+          ? attacks.map(({ foe, roll }) => nameOf(foe.key) + ' ' + roll + '+').join(' / ')
+          : 'no targets');
+      const cost = path.at(-1)[2];
+      $('hint').textContent = cost + ' move cost · ' + (state.move_points - cost) + ' left after moving · Elevation ' + level + (burn ? ' · ' + burn + ' terrain damage' : '') + (gas ? ' · enters poison cloud' : '')
+        + (cost > path.length ? ' · frost slows movement' : '') + forecast;
     } else {
       $('hint').textContent = state.attack_used ? 'Choose a reachable tile.' : 'Fireball can be blocked by cover. Freeze costs the target 1 move next turn. Arcane Blade targets adjacent wizards.';
     }
@@ -2044,7 +2452,7 @@
     if (state?.phase === 'playing' && state.turn === me() && !waiting) {
       const foe = foeAt(hover);
       if (terrainMode) cursor = canCastTerrain(hover) ? 'crosshair' : 'default';
-      else if (foe && !targetReason(foe)) cursor = 'crosshair';
+      else if (aimSpell && foe && !targetReason(foe)) cursor = 'crosshair';
       else if (routeTo(hover).length) cursor = 'pointer';
     }
     canvas.style.cursor = cursor;
@@ -2056,7 +2464,19 @@
     updateHint();
   });
 
+  canvas.addEventListener('contextmenu', ev => {
+    ev.preventDefault();
+    if (state?.phase !== 'playing' || state.turn !== me() || waiting || (!terrainMode && !aimSpell)) return;
+    terrainMode = false;
+    aimSpell = false;
+    hover = canvasTile(ev);
+    canvas.style.cursor = routeTo(hover).length ? 'pointer' : 'default';
+    render();
+  });
+
+
   canvas.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
     if (!state || state.phase !== 'playing' || state.turn !== me() || waiting || currentBattle(animationTime())) return;
     const tile = canvasTile(ev);
     if (!tile) return;
@@ -2068,7 +2488,7 @@
       return;
     }
     const foe = foeAt(tile);
-    if (foe && !targetReason(foe)) {
+    if (aimSpell && foe && !targetReason(foe)) {
       waiting = true; render();
       send({ t: 'attack', target: foe.key, spell: selectedSpell }).catch(() => { waiting = false; render(); });
       return;
@@ -2092,7 +2512,7 @@
         if (index > 0 && tileEffects.get(key)?.kind === 'ice') iceSteps.set(key, start + index * STEP_MS);
       }
       for (const burn of last.burns || []) {
-        floaters.push({ x: burn.x, y: burn.y, text: '-' + burn.damage, color: '#ff9c53', born: start + burn.step * STEP_MS });
+        floaters.push({ x: burn.x, y: burn.y, text: '-' + burn.damage, color: burn.kind === 'poison' ? spells.poison.color : '#ff9c53', born: start + burn.step * STEP_MS });
       }
       if (state.wizards.find(w => w.key === last.who)?.hp === 0) {
         poses.set(last.who, { action: 'fall', born: route.at(-1).end, duration: 440, color: '#ff9c53' });
@@ -2103,7 +2523,34 @@
       const release = startConjure(caster, last.spell, last, now);
       const impact = queueSpellEffect(last.spell, caster, last, release, true);
       playSpellSound(last.spell, release, impact, 'hit');
-      terrainReveal.set(last.x + ',' + last.y, impact);
+      for (const [x, y] of last.tiles || [[last.x, last.y]]) terrainReveal.set(x + ',' + y, impact);
+      const neutralized = last.neutralized || [];
+      if (caster.key === me()) battleScene = {
+        pose: poses.get(caster.key), impact, spell: last.spell, caster: duelWizard(caster),
+        ground: { tileCount: (last.tiles?.length || 1) - neutralized.length, explosion: last.explosion, steam: neutralized.length > 0 },
+      };
+      for (const [x, y] of neutralized) {
+        const tile = toScreen(x, y);
+        casts.push({ spell: last.spell, steam: true, born: impact, duration: 800, from: tile, to: tile });
+      }
+      if (last.explosion) {
+        if (last.spell !== 'fireball') playSpellSound('fireball', impact, impact, 'hit');
+        floaters.push({ x: last.x, y: last.y, text: 'EXPLOSION', born: impact, color: '#ffe194' });
+        for (const [x, y] of last.tiles || []) {
+          const tile = toScreen(x, y);
+          casts.push({ spell: 'fireball', born: impact, duration: 385, from: tile, to: tile, ground: true });
+        }
+      }
+      const victims = Array.isArray(last.affected) ? last.affected : last.affected ? [last.affected] : [];
+      for (const affected of victims) {
+        const health = pendingHealth.get(affected.who) || [];
+        health.push({ at: impact, before: affected.hp_before });
+        pendingHealth.set(affected.who, health);
+        const color = spells[last.explosion ? 'fireball' : last.spell].color;
+        poses.set(affected.who, { action: affected.down ? 'fall' : 'hit', born: impact, duration: 440, color });
+        const text = '-' + affected.damage + (affected.poisoned ? ' POISON' : last.spell === 'freeze' ? ' FROST' : ' BURN');
+        floaters.push({ x: affected.x ?? last.x, y: affected.y ?? last.y, text, born: impact, color });
+      }
     } else if (last.k === 'shield') {
       const w = state.wizards.find(z => z.key === last.who);
       if (!w) return;
@@ -2129,6 +2576,7 @@
         caster: duelWizard(caster, last.caster_pos, last.caster_hp),
         target: duelWizard(w, last.target_pos, last.hp_after),
         damage: last.damage, blocked: last.blocked, hpBefore: before, hpAfter: last.hp_after ?? w.hp,
+        die: last.die, critical: last.critical, heightBonus: last.height_bonus, hitChance: last.hit_chance,
       };
       if (last.damage > 0) {
         const health = pendingHealth.get(w.key) || [];
@@ -2139,7 +2587,7 @@
         const action = last.blocked ? 'shield' : w.hp <= 0 ? 'fall' : 'hit';
         poses.set(w.key, { action, born: impact, duration: 440, color: last.blocked ? SHIELD_COLOR : color });
       }
-      const text = last.blocked ? 'BLOCKED' : last.damage ? '-' + last.damage : 'MISS';
+      const text = last.blocked ? 'BLOCKED' : last.critical ? 'CRIT -' + last.damage : last.damage ? '-' + last.damage : 'MISS';
       floaters.push({ x: w.x, y: w.y, text, color: last.blocked ? SHIELD_COLOR : color, born: impact });
     }
   }
@@ -2163,6 +2611,7 @@
         casts = [];
         floaters = [];
       }
+      if (d.turn !== state?.turn) aimSpell = true;
       if (d.turn !== state?.turn || d.attack_used) terrainMode = false;
       const previous = state;
       state = d;

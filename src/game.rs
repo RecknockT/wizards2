@@ -8,12 +8,18 @@ pub const MAX_PLAYERS: usize = 4;
 pub const MOVE_POINTS: i32 = 3;
 const TURN_LIMIT: Duration = Duration::from_secs(30);
 const BURN_DAMAGE: i32 = 3;
+const EXPLOSION_DAMAGE: i32 = 2 * BURN_DAMAGE;
+const POISON_DAMAGE: i32 = 2;
+const FROST_DAMAGE: i32 = 2;
+const POISON_TURNS: u8 = 2;
+const TERRAIN_ROUNDS: u64 = 2;
 const SHIELD_CHARGES: u8 = 3;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spell {
     Fireball,
     Freeze,
     ArcaneBlade,
+    Poison,
 }
 
 impl Spell {
@@ -22,6 +28,7 @@ impl Spell {
             "fireball" => Some(Self::Fireball),
             "freeze" => Some(Self::Freeze),
             "arcane_blade" => Some(Self::ArcaneBlade),
+            "poison" => Some(Self::Poison),
             _ => None,
         }
     }
@@ -31,28 +38,53 @@ impl Spell {
             Self::Fireball => 4,
             Self::Freeze => 3,
             Self::ArcaneBlade => 1,
+            Self::Poison => 3,
         }
     }
 
-    fn base_chance(self) -> f64 {
+    fn reacts_with(self, other: Self) -> bool {
+        matches!((self, other), (Self::Fireball, Self::Poison) | (Self::Poison, Self::Fireball))
+    }
+
+
+    fn neutralizes(self, other: Self) -> bool {
+        matches!((self, other), (Self::Fireball, Self::Freeze) | (Self::Freeze, Self::Fireball))
+    }
+
+
+    fn base_chance(self) -> u8 {
         match self {
-            Self::Fireball => 0.5,
-            Self::Freeze => 0.6,
-            Self::ArcaneBlade => 0.8,
+            Self::Fireball => 50,
+            Self::Freeze => 60,
+            Self::ArcaneBlade => 80,
+            Self::Poison => 65,
         }
     }
 
-    fn hit_chance(self, accuracy_bonus: u8) -> f64 {
-        (self.base_chance() + accuracy_bonus as f64 / 100.0).min(1.0)
+    fn hit_chance(self, accuracy_bonus: u8, height_bonus: u8) -> u8 {
+        (self.base_chance() + accuracy_bonus + height_bonus).min(95)
     }
 
-    fn roll(self, rng: &mut impl Rng, chance: f64) -> (&'static str, i32) {
+    fn roll(self, rng: &mut impl Rng, chance: u8) -> (&'static str, u8, i32, Option<u8>) {
         let (name, damage) = match self {
             Self::Fireball => ("fireball", 8..=11),
             Self::Freeze => ("freeze", 5..=7),
             Self::ArcaneBlade => ("arcane_blade", 6..=8),
+            Self::Poison => ("poison", 3..=5),
         };
-        (name, if rng.gen_bool(chance.clamp(0.0, 1.0)) { rng.gen_range(damage) } else { 0 })
+        let die = rng.gen_range(1..=20);
+        let cutoff = 20 - chance / 5;
+        // Resolve the boundary face separately to preserve one-point accuracy bonuses.
+        let edge_roll = (die == cutoff && die > 1 && chance % 5 > 0)
+            .then(|| rng.gen_range(1..=5));
+        let damage = match die {
+            20 => rng.gen_range(damage) * 2,
+            1 => 0,
+            _ if die > cutoff => rng.gen_range(damage),
+            _ if edge_roll.is_some_and(|roll| roll <= chance % 5) => rng.gen_range(damage),
+            _ => 0,
+        };
+        (name, die, damage, edge_roll)
     }
 }
 pub const MAP_SIZE: usize = 11;
@@ -131,6 +163,7 @@ impl Map {
         start_y: i32,
         max_cost: i32,
         is_blocked: &dyn Fn(i32, i32) -> bool,
+        step_cost: &dyn Fn(i32, i32) -> i32,
     ) -> std::collections::HashMap<(i32, i32), i32> {
         let mut cost: std::collections::HashMap<(i32, i32), i32> = std::collections::HashMap::new();
         cost.insert((start_x, start_y), 0);
@@ -144,10 +177,11 @@ impl Map {
                 if !self.can_step((x, y), (nx, ny)) || is_blocked(nx, ny) {
                     continue;
                 }
-                if cost.get(&(nx, ny)).is_some_and(|&existing| existing <= c + 1) {
+                let next_cost = c + step_cost(nx, ny);
+                if next_cost > max_cost || cost.get(&(nx, ny)).is_some_and(|&existing| existing <= next_cost) {
                     continue;
                 }
-                cost.insert((nx, ny), c + 1);
+                cost.insert((nx, ny), next_cost);
                 frontier.push((nx, ny));
             }
         }
@@ -208,7 +242,7 @@ impl Map {
 
     fn all_walkable_tiles_connected(&self) -> bool {
         let (x, y) = SPAWNS[0];
-        let reachable = self.reachable(x, y, (self.width * self.height) as i32, &|_, _| false);
+        let reachable = self.reachable(x, y, (self.width * self.height) as i32, &|_, _| false, &|_, _| 1);
         (0..self.height as i32).all(|y1| {
             (0..self.width as i32).all(|x1| {
                 (x1, y1) == (x, y) || !self.walkable(x1, y1) || reachable.contains_key(&(x1, y1))
@@ -368,6 +402,8 @@ pub struct Wizard {
     pub y: i32,
     pub accuracy_bonus: u8,
     chilled: bool,
+    poison_turns: u8,
+    burning: bool,
     shielded: bool,
     shield_charges: u8,
 }
@@ -376,6 +412,8 @@ pub struct Wizard {
 /// rolled for itself could pick its own numbers.
 #[derive(Debug)]
 struct TerrainEffect {
+    cast_id: u64,
+    owner: usize,
     x: i32,
     y: i32,
     spell: Spell,
@@ -448,6 +486,8 @@ impl Game {
                 y: SPAWNS[i].1,
                 accuracy_bonus: 0,
                 chilled: false,
+                poison_turns: 0,
+                burning: false,
                 shielded: false,
                 shield_charges: SHIELD_CHARGES,
             })
@@ -504,8 +544,20 @@ impl Game {
             .filter(|w| w.hp > 0 && w.key != wiz.key)
             .map(|w| (w.x, w.y))
             .collect();
-        self.map.reachable(wiz.x, wiz.y, self.move_points, &|x, y| blocked.contains(&(x, y)))
+        self.map.reachable(wiz.x, wiz.y, self.move_points, &|x, y| blocked.contains(&(x, y)),
+            &|x, y| self.movement_cost(self.turn, x, y))
     }
+
+    fn hostile_frost(&self, wizard: usize, x: i32, y: i32) -> bool {
+        self.map.tile_at(x, y) != Some(Tile::Ice) && self.terrain.iter().any(|effect| {
+            effect.spell == Spell::Freeze && effect.owner != wizard && (effect.x, effect.y) == (x, y)
+        })
+    }
+
+    fn movement_cost(&self, wizard: usize, x: i32, y: i32) -> i32 {
+        if self.hostile_frost(wizard, x, y) { 2 } else { 1 }
+    }
+
 
     fn spell_obstacle(&self, caster: &Wizard, (x, y): (i32, i32), spell: Spell) -> Option<&'static str> {
         let distance = (x - caster.x).abs() + (y - caster.y).abs();
@@ -518,6 +570,15 @@ impl Game {
         None
     }
 
+    fn height_bonus(&self, caster: &Wizard, target: &Wizard) -> u8 {
+        let level = |wizard: &Wizard| {
+            self.map.elevations.get(wizard.y as usize)
+                .and_then(|row| row.get(wizard.x as usize))
+                .copied().unwrap_or_default()
+        };
+        level(caster).saturating_sub(level(target)) * 5
+    }
+
     fn targets(&self) -> Vec<Value> {
         if self.phase != Phase::Playing || self.attack_used {
             return Vec::new();
@@ -527,29 +588,110 @@ impl Game {
             .filter(|w| w.hp > 0 && w.key != caster.key)
             .map(|w| json!({
                 "key": w.key,
+                "height_bonus": self.height_bonus(caster, w),
                 "fireball": self.spell_obstacle(caster, (w.x, w.y), Spell::Fireball),
                 "freeze": self.spell_obstacle(caster, (w.x, w.y), Spell::Freeze),
                 "arcane_blade": self.spell_obstacle(caster, (w.x, w.y), Spell::ArcaneBlade),
+                "poison": self.spell_obstacle(caster, (w.x, w.y), Spell::Poison),
             }))
             .collect()
     }
 
+    fn move_targets(&self, reachable: &std::collections::HashMap<(i32, i32), i32>) -> Vec<Value> {
+        if self.phase != Phase::Playing || self.attack_used {
+            return Vec::new();
+        }
+        let mut caster = self.wizards[self.turn].clone();
+        let spells = [Spell::Fireball, Spell::Freeze, Spell::ArcaneBlade, Spell::Poison];
+        reachable.keys().map(|&(x, y)| {
+            (caster.x, caster.y) = (x, y);
+            let targets: Vec<_> = self.wizards.iter().enumerate()
+                .filter(|(_, foe)| foe.hp > 0 && foe.key != caster.key)
+                .filter_map(|(i, foe)| {
+                    let bonus = self.height_bonus(&caster, foe);
+                    let rolls = spells.map(|spell| {
+                        self.spell_obstacle(&caster, (foe.x, foe.y), spell).is_none()
+                            .then(|| 21 - spell.hit_chance(caster.accuracy_bonus, bonus) / 5)
+                    });
+                    rolls.iter().any(Option::is_some).then(|| json!([i, rolls]))
+                }).collect();
+            json!([x, y, targets])
+        }).collect()
+    }
+
+
+    fn terrain_supports(&self, x: i32, y: i32, spell: Spell) -> bool {
+        match self.map.tile_at(x, y) {
+            Some(Tile::Grass | Tile::Path | Tile::Bridge) => spell != Spell::ArcaneBlade,
+            Some(Tile::Water) => spell == Spell::Freeze,
+            Some(Tile::Ice) => spell == Spell::Fireball && self.terrain.iter().any(|e|
+                e.spell == Spell::Freeze && (e.x, e.y) == (x, y) && e.expires > self.turn_serial),
+            _ => false,
+        }
+    }
+
+    fn terrain_footprint(&self, x: i32, y: i32, spell: Spell) -> Vec<(i32, i32)> {
+        let caster = &self.wizards[self.turn];
+        let mut tiles = vec![(x, y)];
+        tiles.extend(self.map.neighbors(x, y).filter(|&(nx, ny)| {
+            self.terrain_supports(nx, ny, spell)
+                && !self.terrain.iter().any(|effect| (effect.x, effect.y) == (nx, ny) && !spell.reacts_with(effect.spell) && !spell.neutralizes(effect.spell))
+                && (spell == Spell::Freeze || (caster.x, caster.y) != (nx, ny))
+        }));
+        tiles
+    }
+
+
+    fn terrain_area(&self, x: i32, y: i32, spell: Spell) -> (Vec<(i32, i32)>, bool, Vec<(i32, i32)>) {
+        let mut tiles = self.terrain_footprint(x, y, spell);
+        let neutralized = self.terrain.iter()
+            .filter(|effect| spell.neutralizes(effect.spell) && tiles.contains(&(effect.x, effect.y)))
+            .map(|effect| (effect.x, effect.y)).collect();
+        let reactions: std::collections::HashSet<_> = self.terrain.iter()
+            .filter(|effect| spell.reacts_with(effect.spell) && tiles.contains(&(effect.x, effect.y)))
+            .map(|effect| effect.cast_id)
+            .collect();
+        if reactions.is_empty() { return (tiles, false, neutralized); }
+        for effect in &self.terrain {
+            let tile = (effect.x, effect.y);
+            if reactions.contains(&effect.cast_id) && !tiles.contains(&tile) {
+                tiles.push(tile);
+            }
+        }
+        (tiles, true, neutralized)
+    }
+
+
     fn terrain_obstacle(&self, x: i32, y: i32, spell: Spell) -> Option<&'static str> {
-        let tile = self.map.tile_at(x, y);
-        let allowed = match spell {
-            Spell::Fireball => matches!(tile, Some(Tile::Grass | Tile::Path | Tile::Bridge)),
-            Spell::Freeze => tile == Some(Tile::Water),
-            Spell::ArcaneBlade => false,
-        };
-        if !allowed { return Some("that spell cannot affect this tile"); }
-        if self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y)) {
+        if !self.terrain_supports(x, y, spell) { return Some("that spell cannot affect this tile"); }
+        if self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y) && !spell.reacts_with(effect.spell) && !spell.neutralizes(effect.spell)) {
             return Some("that tile is already affected");
         }
-        if self.wizards.iter().any(|w| w.hp > 0 && (w.x, w.y) == (x, y)) {
+        let caster = &self.wizards[self.turn];
+        if self.wizards.iter().any(|w| w.hp > 0 && (w.x, w.y) == (x, y)
+            && w.key == caster.key)
+        {
             return Some("that tile is occupied");
         }
         self.spell_obstacle(&self.wizards[self.turn], (x, y), spell)
     }
+
+    fn touch_hazard(wizard: &mut Wizard, spell: Spell) -> i32 {
+        let damage = match spell {
+            Spell::Fireball => {
+                wizard.burning = true;
+                BURN_DAMAGE
+            }
+            Spell::Poison => {
+                wizard.poison_turns = wizard.poison_turns.max(1);
+                POISON_DAMAGE
+            }
+            _ => return 0,
+        }.min(wizard.hp);
+        wizard.hp -= damage;
+        damage
+    }
+
 
     pub fn cast_terrain(&mut self, by: &str, x: i32, y: i32, spell: Spell) -> Result<(), String> {
         if self.current() != Some(by) { return Err("it isn't your turn".into()); }
@@ -557,18 +699,78 @@ impl Game {
         if let Some(reason) = self.terrain_obstacle(x, y, spell) { return Err(reason.into()); }
 
         let name = match spell {
-            Spell::Freeze => {
-                self.map.grid[y as usize][x as usize] = Tile::Ice;
-                "freeze"
-            }
+            Spell::Freeze => "freeze",
             Spell::Fireball => "fireball",
+            Spell::Poison => "poison",
             Spell::ArcaneBlade => return Err("Arcane Blade only targets wizards".into()),
         };
-        self.terrain.push(TerrainEffect { x, y, spell, expires: self.turn_serial + self.wizards.len() as u64 });
+        let (tiles, explosion, neutralized) = self.terrain_area(x, y, spell);
+        if spell == Spell::Freeze {
+            for &(tx, ty) in &tiles {
+                if self.map.tile_at(tx, ty) == Some(Tile::Water) {
+                    self.map.grid[ty as usize][tx as usize] = Tile::Ice;
+                }
+            }
+        }
+        let residue = if explosion { Spell::Fireball } else { spell };
+        let rounds = if explosion { 1 } else { TERRAIN_ROUNDS };
+        let expires = self.turn_serial + rounds * self.wizards.len() as u64;
         self.attack_used = true;
         self.seq += 1;
-        let action = json!({ "k": "terrain", "by": by, "spell": name, "x": x, "y": y });
+        let cast_id = self.seq;
+        self.terrain.retain_mut(|effect| {
+            let tile = (effect.x, effect.y);
+            if neutralized.contains(&tile) && self.map.tile_at(effect.x, effect.y) == Some(Tile::Ice) {
+                effect.expires = self.turn_serial;
+                return true;
+            }
+            !tiles.contains(&tile)
+        });
+        self.terrain.extend(tiles.iter().filter(|tile| !neutralized.contains(tile))
+            .map(|&(x, y)| TerrainEffect { cast_id, owner: self.turn, x, y, spell: residue, expires }));
+        let mut affected = Vec::new();
+        let mut fallen = Vec::new();
+        for (i, wizard) in self.wizards.iter_mut().enumerate() {
+            if wizard.hp <= 0 || !tiles.contains(&(wizard.x, wizard.y)) { continue; }
+            if spell == Spell::Freeze && (i == self.turn || self.map.tile_at(wizard.x, wizard.y) == Some(Tile::Ice)) {
+                continue;
+            }
+            let hp_before = wizard.hp;
+            let canceled = neutralized.contains(&(wizard.x, wizard.y));
+            let damage = if explosion && !canceled {
+                let damage = EXPLOSION_DAMAGE.min(wizard.hp);
+                wizard.hp -= damage;
+                wizard.burning = true;
+                damage
+            } else if spell == Spell::Freeze {
+                let damage = FROST_DAMAGE.min(wizard.hp);
+                wizard.hp -= damage;
+                damage
+            } else if canceled {
+                let damage = BURN_DAMAGE.min(wizard.hp);
+                wizard.hp -= damage;
+                damage
+            } else {
+                Self::touch_hazard(wizard, spell)
+            };
+            if damage == 0 { continue; }
+            let down = wizard.hp == 0;
+            affected.push(json!({
+                "who": wizard.key, "x": wizard.x, "y": wizard.y, "hp_before": hp_before,
+                "damage": damage, "poisoned": !explosion && spell == Spell::Poison, "down": down,
+            }));
+            if down { fallen.push(wizard.key.clone()); }
+        }
+        self.expire_terrain();
+        let action = json!({
+            "k": "terrain", "by": by, "spell": name, "x": x, "y": y, "tiles": tiles, "affected": affected, "explosion": explosion, "neutralized": neutralized,
+        });
         self.note(action.clone());
+        if !fallen.is_empty() {
+            let caster_down = self.wizards[self.turn].hp == 0;
+            for who in fallen { self.note(json!({ "k": "down", "who": who })); }
+            if !self.check_over() && caster_down { self.advance_turn(); }
+        }
         self.last = Some(action);
         Ok(())
     }
@@ -576,7 +778,7 @@ impl Game {
     fn expire_terrain(&mut self) {
         self.terrain.retain(|effect| {
             if effect.expires > self.turn_serial { return true; }
-            if effect.spell != Spell::Freeze { return false; }
+            if effect.spell != Spell::Freeze || self.map.grid[effect.y as usize][effect.x as usize] != Tile::Ice { return false; }
             if self.wizards.iter().any(|w| w.hp > 0 && (w.x, w.y) == (effect.x, effect.y)) {
                 return true;
             }
@@ -597,33 +799,45 @@ impl Game {
         let start = (self.wizards[i].x, self.wizards[i].y);
         let mut tile = (x, y);
         let mut path = vec![tile];
-        for distance in (1..cost).rev() {
+        let mut remaining = cost;
+        while remaining > 0 {
+            remaining -= self.movement_cost(i, tile.0, tile.1);
+            if remaining == 0 { break; }
             tile = self.map.neighbors(tile.0, tile.1)
-                .find(|&neighbor| self.map.can_step(neighbor, tile) && reachable.get(&neighbor) == Some(&distance))
+                .find(|&neighbor| self.map.can_step(neighbor, tile) && reachable.get(&neighbor) == Some(&remaining))
                 .expect("every reachable tile has a predecessor");
             path.push(tile);
         }
         path.push(start);
         path.reverse();
         let mut burns = Vec::new();
+        let mut poisoned = false;
         let mut steps = 0;
+        let mut spent = 0;
         for &(x, y) in path.iter().skip(1) {
             self.wizards[i].x = x;
             self.wizards[i].y = y;
             steps += 1;
-            if self.terrain.iter().any(|effect| effect.spell == Spell::Fireball && (effect.x, effect.y) == (x, y)) {
-                let damage = BURN_DAMAGE.min(self.wizards[i].hp);
-                self.wizards[i].hp -= damage;
-                burns.push(json!({ "x": x, "y": y, "damage": damage, "step": steps }));
-                if self.wizards[i].hp == 0 { break; }
+            let step_cost = self.movement_cost(i, x, y);
+            spent += step_cost;
+            if let Some(spell) = self.terrain.iter().find(|effect| (effect.x, effect.y) == (x, y))
+                .map(|effect| effect.spell)
+            {
+                let damage = Self::touch_hazard(&mut self.wizards[i], spell);
+                if damage > 0 {
+                    let kind = if spell == Spell::Poison { "poison" } else { "fire" };
+                    poisoned |= spell == Spell::Poison;
+                    burns.push(json!({ "x": x, "y": y, "damage": damage, "step": steps, "kind": kind }));
+                    if self.wizards[i].hp == 0 { break; }
+                }
             }
         }
         path.truncate(steps + 1);
-        self.move_points -= steps as i32;
+        self.move_points -= spent;
         self.expire_terrain();
         self.seq += 1;
         let (x, y) = *path.last().unwrap();
-        let action = json!({ "k": "move", "who": by, "x": x, "y": y, "cost": steps, "path": path, "burns": burns });
+        let action = json!({ "k": "move", "who": by, "x": x, "y": y, "cost": spent, "path": path, "burns": burns, "poisoned": poisoned });
         self.note(action.clone());
         if self.wizards[i].hp == 0 {
             self.note(json!({ "k": "down", "who": by }));
@@ -654,13 +868,16 @@ impl Game {
         }
         self.attack_used = true;
         let caster_accuracy = self.wizards[i].accuracy_bonus;
-        let chance = spell.hit_chance(caster_accuracy);
-        let (name, rolled_damage) = spell.roll(rng, chance);
+        let height_bonus = self.height_bonus(&self.wizards[i], &self.wizards[t]);
+        let chance = spell.hit_chance(caster_accuracy, height_bonus);
+        let (name, die, rolled_damage, edge_roll) = spell.roll(rng, chance);
         self.wizards[i].accuracy_bonus = (caster_accuracy + 1).min(100);
         let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
         let damage = if blocked { 0 } else { rolled_damage };
         let chilled = spell == Spell::Freeze && damage > 0 && self.wizards[t].hp > damage;
         self.wizards[t].chilled |= chilled;
+        let poisoned = spell == Spell::Poison && damage > 0 && self.wizards[t].hp > damage;
+        if poisoned { self.wizards[t].poison_turns = POISON_TURNS; }
         let hp_before = self.wizards[t].hp;
         self.wizards[t].hp = (hp_before - damage).max(0);
         self.seq += 1;
@@ -672,7 +889,9 @@ impl Game {
             "by": by,
             "target": target,
             "damage": damage,
-            "spell": name, "chilled": chilled, "blocked": blocked,
+            "die": die, "critical": die == 20, "height_bonus": height_bonus, "hit_chance": chance,
+            "edge_roll": edge_roll, "edge_needed": chance % 5,
+            "spell": name, "chilled": chilled, "poisoned": poisoned, "blocked": blocked,
         });
         self.note(action.clone());
         if self.wizards[t].hp == 0 {
@@ -760,19 +979,42 @@ impl Game {
         self.move_points = MOVE_POINTS;
         self.attack_used = false;
         let n = self.wizards.len();
-        for step in 1..=n {
-            let next = (self.turn + step) % n;
-            if self.wizards[next].hp > 0 {
-                self.turn = next;
-                self.turn_serial += step as u64;
-                self.expire_terrain();
-                if std::mem::take(&mut self.wizards[next].chilled) {
-                    self.move_points -= 1;
-                }
-                return;
+        loop {
+            let Some((step, next)) = (1..=n)
+                .map(|step| (step, (self.turn + step) % n))
+                .find(|&(_, next)| self.wizards[next].hp > 0)
+            else { return; };
+            self.turn = next;
+            self.turn_serial += step as u64;
+            self.expire_terrain();
+            let wizard = &mut self.wizards[next];
+            let burning = std::mem::take(&mut wizard.burning);
+            let poisoned = wizard.poison_turns > 0;
+            wizard.poison_turns = wizard.poison_turns.saturating_sub(1);
+            let burn_damage = if burning { BURN_DAMAGE.min(wizard.hp) } else { 0 };
+            wizard.hp -= burn_damage;
+            let poison_damage = if poisoned { POISON_DAMAGE.min(wizard.hp) } else { 0 };
+            wizard.hp -= poison_damage;
+            let down = wizard.hp == 0;
+            let who = wizard.key.clone();
+            if !down && std::mem::take(&mut wizard.chilled) {
+                self.move_points -= 1;
             }
+            if burn_damage > 0 {
+                self.note(json!({ "k": "burn_tick", "who": who, "damage": burn_damage }));
+            }
+            if poison_damage > 0 {
+                self.note(json!({ "k": "poison_tick", "who": who, "damage": poison_damage }));
+            }
+            if down {
+                self.note(json!({ "k": "down", "who": who }));
+                if self.check_over() { return; }
+                continue;
+            }
+            return;
         }
     }
+
 
     fn check_over(&mut self) -> bool {
         let standing: Vec<&Wizard> = self.wizards.iter().filter(|w| w.hp > 0).collect();
@@ -797,6 +1039,7 @@ impl Game {
     }
 
     pub fn state(&self) -> Value {
+        let reachable = self.reachable();
         json!({
             "t": "state",
             "seq": self.seq,
@@ -809,24 +1052,33 @@ impl Game {
             "elevations": self.map.elevations,
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
-                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "shielded": w.shielded, "shield_charges": w.shield_charges,
+                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "poison_turns": w.poison_turns, "burning": w.burning, "shielded": w.shielded, "shield_charges": w.shield_charges,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
             "turn_remaining_ms": (self.phase == Phase::Playing)
                 .then(|| self.turn_deadline.saturating_duration_since(Instant::now()).as_millis()),
             "move_points": self.move_points,
             "attack_used": self.attack_used,
-            "reachable": self.reachable().iter().map(|((x, y), &c)| json!([x, y, c])).collect::<Vec<_>>(),
+            "reachable": reachable.iter().map(|((x, y), &c)| json!([x, y, c])).collect::<Vec<_>>(),
             "targets": self.targets(),
+            "move_targets": self.move_targets(&reachable),
             "terrain": self.terrain.iter().map(|effect| json!({
                 "x": effect.x, "y": effect.y,
-                "kind": if effect.spell == Spell::Freeze { "ice" } else { "fire" },
+                "kind": match effect.spell {
+                    Spell::Freeze if self.map.tile_at(effect.x, effect.y) == Some(Tile::Ice) => "ice",
+                    Spell::Freeze => "frost", Spell::Poison => "poison", _ => "fire",
+                },
+                "owner": self.wizards[effect.owner].key,
                 "turns": effect.expires.saturating_sub(self.turn_serial),
             })).collect::<Vec<_>>(),
             "terrain_targets": if self.phase == Phase::Playing && !self.attack_used {
-                [("fireball", Spell::Fireball), ("freeze", Spell::Freeze)].into_iter().map(|(name, spell)| {
+                [("fireball", Spell::Fireball), ("freeze", Spell::Freeze), ("poison", Spell::Poison)].into_iter().map(|(name, spell)| {
                     let tiles: Vec<_> = (0..self.map.height as i32).flat_map(|y| (0..self.map.width as i32).map(move |x| (x, y)))
-                        .filter(|&(x, y)| self.terrain_obstacle(x, y, spell).is_none()).collect();
+                        .filter(|&(x, y)| self.terrain_obstacle(x, y, spell).is_none())
+                        .map(|(x, y)| {
+                            let (tiles, explosion, neutralized) = self.terrain_area(x, y, spell);
+                            (x, y, tiles, explosion, neutralized)
+                        }).collect();
                     (name, tiles)
                 }).collect::<std::collections::HashMap<_, _>>()
             } else { std::collections::HashMap::new() },
@@ -924,7 +1176,7 @@ mod tests {
         let hp_before = g.wizards[1].hp;
         g.attack(&first, &second, Spell::Freeze, rng).unwrap();
         let dealt = hp_before - g.wizards[1].hp;
-        assert!(dealt == 0 || (5..=7).contains(&dealt), "damage {dealt}");
+        assert!(dealt == 0 || (5..=7).contains(&dealt) || [10, 12, 14].contains(&dealt), "damage {dealt}");
         assert!(g.attack(&first, &second, Spell::Freeze, rng).is_err());
         g.end_by_player(&first).unwrap();
         assert_eq!(g.wizards[0].hp, 24);
@@ -944,7 +1196,7 @@ mod tests {
         assert!(g.attack(&first, &second, Spell::Freeze, &mut rng).is_err());
         g.end_by_player(&first).unwrap();
 
-        let mut miss = rand::rngs::mock::StepRng::new(u64::MAX, 0);
+        let mut miss = rand::rngs::mock::StepRng::new(0, 0);
         g.attack(&second, &first, Spell::Freeze, &mut miss).unwrap();
         assert!(g.wizards[0].shielded);
         g.end_by_player(&second).unwrap();
@@ -952,7 +1204,7 @@ mod tests {
         assert!(!g.attack_used);
         g.end_by_player(&first).unwrap();
 
-        let mut hit = rand::rngs::mock::StepRng::new(0, 0);
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert_eq!(g.state()["last"]["blocked"], true);
         assert!(!g.wizards[0].shielded);
@@ -976,7 +1228,7 @@ mod tests {
         let second = game.wizards[1].key.clone();
         (game.wizards[0].x, game.wizards[0].y) = (3, 3);
         (game.wizards[1].x, game.wizards[1].y) = (4, 3);
-        let mut hit = rand::rngs::mock::StepRng::new(0, 0);
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
         for remaining in (0..SHIELD_CHARGES).rev() {
             game.shield(&first).unwrap();
             assert_eq!(game.wizards[0].shield_charges, remaining);
@@ -994,6 +1246,46 @@ mod tests {
     }
 
     #[test]
+    fn freeze_cross_keeps_water_walkable_and_only_slows_enemy_movement_on_land() {
+        let mut rng = StdRng::seed_from_u64(45);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (2, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (6, 4);
+        game.map.grid[4][4] = Tile::Water;
+        game.map.grid[5][4] = Tile::Water;
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        game.cast_terrain(&a, 4, 4, Spell::Freeze).unwrap();
+        assert_eq!(game.terrain.len(), 5);
+        assert_eq!(game.map.tile_at(4, 4), Some(Tile::Ice));
+        assert_eq!(game.map.tile_at(4, 5), Some(Tile::Ice));
+        assert_eq!(game.map.tile_at(3, 4), Some(Tile::Grass));
+
+        game.step(&a, 3, 4).unwrap();
+        assert_eq!(game.wizards[0].hp, MAX_HP);
+        assert_eq!(game.move_points, 2);
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.reachable().get(&(5, 4)), Some(&2));
+        assert_eq!(game.reachable().get(&(4, 4)), Some(&3));
+        game.step(&b, 4, 4).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP);
+        assert!(!game.wizards[1].chilled);
+        assert_eq!(game.move_points, 0);
+        assert_eq!(game.state()["last"]["cost"], 3);
+        game.end_by_player(&b).unwrap();
+        assert_eq!(game.terrain.len(), 5);
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 6, 4).unwrap();
+        game.end_by_player(&b).unwrap();
+        assert!(game.terrain.is_empty());
+        assert_eq!(game.map.tile_at(4, 4), Some(Tile::Water));
+        assert_eq!(game.map.tile_at(5, 4), Some(Tile::Grass));
+    }
+
+
+    #[test]
     fn frozen_water_opens_a_crossing_and_melts_after_it_is_vacated() {
         let mut rng = StdRng::seed_from_u64(37);
         let mut game = Game::default();
@@ -1008,6 +1300,8 @@ mod tests {
         assert!(game.cast_terrain(&a, 4, 2, Spell::Fireball).is_err());
         game.cast_terrain(&a, 4, 2, Spell::Freeze).unwrap();
         assert!(game.map.walkable(4, 2));
+        assert_eq!(game.wizards[1].hp, MAX_HP - FROST_DAMAGE);
+        assert!(!game.wizards[1].chilled);
         assert!(game.shield(&a).is_err());
         game.end_by_player(&a).unwrap();
         game.step(&b, 4, 2).unwrap();
@@ -1015,8 +1309,309 @@ mod tests {
         assert_eq!(game.map.tile_at(4, 2), Some(Tile::Ice));
         game.end_by_player(&a).unwrap();
         game.step(&b, 5, 2).unwrap();
+        assert_eq!(game.map.tile_at(4, 2), Some(Tile::Ice));
+        game.end_by_player(&b).unwrap();
         assert_eq!(game.map.tile_at(4, 2), Some(Tile::Water));
     }
+
+    #[test]
+    fn poison_bolt_ticks_twice_and_shield_blocks_the_status() {
+        let mut rng = StdRng::seed_from_u64(35);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+        game.wizards[1].shielded = true;
+        game.attack(&a, &b, Spell::Poison, &mut hit).unwrap();
+        assert_eq!(game.wizards[1].poison_turns, 0);
+        game.end_by_player(&a).unwrap();
+        game.end_by_player(&b).unwrap();
+        game.attack(&a, &b, Spell::Poison, &mut hit).unwrap();
+        let after_hit = game.wizards[1].hp;
+        assert!(after_hit < MAX_HP);
+        for tick in 1..=2 {
+            game.end_by_player(&a).unwrap();
+            assert_eq!(game.wizards[1].hp, after_hit - tick * POISON_DAMAGE);
+            game.end_by_player(&b).unwrap();
+        }
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.wizards[1].hp, after_hit - 2 * POISON_DAMAGE);
+    }
+
+    #[test]
+    fn poison_cloud_damages_on_contact_and_once_at_turn_start() {
+        let mut rng = StdRng::seed_from_u64(36);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (3, 4);
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        game.cast_terrain(&a, 4, 4, Spell::Poison).unwrap();
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 4, 4).unwrap();
+        assert_eq!(game.wizards[1].poison_turns, 1);
+        assert_eq!(game.wizards[1].hp, MAX_HP - 3 * POISON_DAMAGE);
+        game.end_by_player(&b).unwrap();
+        assert!(!game.terrain.is_empty());
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP - 4 * POISON_DAMAGE);
+        game.end_by_player(&b).unwrap();
+        assert!(game.terrain.is_empty());
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP - 4 * POISON_DAMAGE);
+    }
+
+
+    #[test]
+    fn projected_attacks_use_the_destination_height_and_cover() {
+        let mut rng = StdRng::seed_from_u64(34);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (3, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (7, 4);
+        game.map.elevations[4][4] = 1;
+        game.map.elevations[4][5] = 2;
+        let projected = |game: &Game| {
+            game.move_targets(&game.reachable()).into_iter()
+                .find(|tile| tile[0] == 5 && tile[1] == 4).unwrap()
+        };
+        assert_eq!(projected(&game)[2], json!([[1, [9, 7, null, 6]]]));
+        game.map.grid[4][6] = Tile::Tree;
+        assert_eq!(projected(&game)[2], json!([[1, [null, 7, null, 6]]]));
+    }
+
+
+    #[test]
+    fn d20_natural_rolls_and_high_ground_change_spell_outcomes() {
+        let mut rng = StdRng::seed_from_u64(27);
+        let mut saw = [false; 3];
+        for _ in 0..200 {
+            let (_, die, damage, _) = Spell::Fireball.roll(&mut rng, 50);
+            match die {
+                1..=10 => {
+                    assert_eq!(damage, 0);
+                    saw[0] = true;
+                }
+                11..=19 => {
+                    assert!((8..=11).contains(&damage));
+                    saw[1] = true;
+                }
+                20 => {
+                    assert!([16, 18, 20, 22].contains(&damage));
+                    saw[2] = true;
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(saw.into_iter().all(|value| value));
+
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        let caster = &game.wizards[0];
+        let target = &game.wizards[1];
+        for (level, bonus) in [(0, 0), (1, 5), (2, 10)] {
+            game.map.elevations[caster.y as usize][caster.x as usize] = level;
+            assert_eq!(game.height_bonus(caster, target), bonus);
+            assert_eq!(game.height_bonus(target, caster), 0);
+            assert_eq!(game.targets()[0]["height_bonus"], bonus);
+        }
+    }
+
+    #[test]
+    fn terrain_can_be_cast_under_a_rival_and_applies_on_contact() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for spell in [Spell::Fireball, Spell::Poison] {
+            let mut game = Game::default();
+            game.start(&keys(2), &mut rng).unwrap();
+            game.map = Map::new(MAP_SIZE, MAP_SIZE);
+            (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+            (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+            let caster = game.wizards[0].key.clone();
+            let rival = game.wizards[1].key.clone();
+            assert!(game.cast_terrain(&caster, 4, 4, spell).is_err());
+            if spell == Spell::Fireball {
+                game.wizards[1].hp = BURN_DAMAGE;
+            }
+            game.cast_terrain(&caster, 5, 4, spell).unwrap();
+            assert_eq!(game.state()["last"]["affected"][0]["who"], rival);
+            if spell == Spell::Fireball {
+                assert_eq!(game.wizards[1].hp, 0);
+                assert_eq!(game.winner.as_deref(), Some(caster.as_str()));
+            } else {
+                assert_eq!(game.wizards[1].hp, MAX_HP - POISON_DAMAGE);
+                assert_eq!(game.wizards[1].poison_turns, 1);
+            }
+        }
+    }
+
+
+    #[test]
+    fn fire_and_frost_neutralize_only_overlapping_tiles_and_still_deal_contact_damage() {
+        let mut rng = StdRng::seed_from_u64(48);
+        for (first, second, expected_damage) in [
+            (Spell::Fireball, Spell::Freeze, FROST_DAMAGE),
+            (Spell::Freeze, Spell::Fireball, BURN_DAMAGE),
+        ] {
+            let mut game = Game::default();
+            game.start(&keys(3), &mut rng).unwrap();
+            game.map = Map::new(MAP_SIZE, MAP_SIZE);
+            for (wizard, (x, y)) in game.wizards.iter_mut().zip([(2, 4), (6, 4), (4, 4)]) {
+                (wizard.x, wizard.y) = (x, y);
+            }
+            let a = game.wizards[0].key.clone();
+            let b = game.wizards[1].key.clone();
+            game.cast_terrain(&a, 4, 4, first).unwrap();
+            game.end_by_player(&a).unwrap();
+            let before = game.wizards[2].hp;
+            game.cast_terrain(&b, 5, 4, second).unwrap();
+            assert_eq!(game.wizards[2].hp, before - expected_damage);
+            assert_eq!(game.wizards[2].burning, first == Spell::Fireball);
+            assert_eq!(game.state()["last"]["neutralized"].as_array().unwrap().len(), 2);
+            assert!(game.terrain.iter().all(|e| ![(4, 4), (5, 4)].contains(&(e.x, e.y))));
+            assert!(game.terrain.iter().any(|e| (e.x, e.y, e.spell) == (3, 4, first)));
+            assert!(game.terrain.iter().any(|e| (e.x, e.y, e.spell) == (5, 5, second)));
+        }
+    }
+
+    #[test]
+    fn fire_thaws_frozen_water_after_its_occupant_steps_off() {
+        let mut rng = StdRng::seed_from_u64(49);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (3, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (6, 4);
+        game.map.grid[4][4] = Tile::Water;
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        game.cast_terrain(&a, 4, 4, Spell::Freeze).unwrap();
+        game.step(&a, 4, 4).unwrap();
+        game.end_by_player(&a).unwrap();
+        game.cast_terrain(&b, 4, 4, Spell::Fireball).unwrap();
+        assert_eq!(game.wizards[0].hp, MAX_HP - BURN_DAMAGE);
+        assert!(!game.wizards[0].burning);
+        assert_eq!(game.map.tile_at(4, 4), Some(Tile::Ice));
+        game.end_by_player(&b).unwrap();
+        game.step(&a, 3, 4).unwrap();
+        assert_eq!(game.map.tile_at(4, 4), Some(Tile::Water));
+        assert!(game.terrain.iter().all(|e| (e.x, e.y) != (4, 4)));
+    }
+
+
+    #[test]
+    fn overlapping_fire_and_poison_explode_across_both_areas_in_either_order() {
+        let mut rng = StdRng::seed_from_u64(44);
+        for (first, second) in [(Spell::Fireball, Spell::Poison), (Spell::Poison, Spell::Fireball)] {
+            let mut game = Game::default();
+            game.start(&keys(4), &mut rng).unwrap();
+            game.map = Map::new(MAP_SIZE, MAP_SIZE);
+            for (wizard, (x, y)) in game.wizards.iter_mut().zip([(2, 4), (5, 6), (3, 4), (6, 4)]) {
+                (wizard.x, wizard.y) = (x, y);
+            }
+            let a = game.wizards[0].key.clone();
+            let b = game.wizards[1].key.clone();
+            game.cast_terrain(&a, 4, 4, first).unwrap();
+            game.end_by_player(&a).unwrap();
+            let (affected_tiles, reacts, _) = game.terrain_area(5, 4, second);
+            assert!(reacts);
+            assert!(affected_tiles.contains(&(3, 4)));
+            assert!(affected_tiles.contains(&(6, 4)));
+            let old_hp = game.wizards[2].hp;
+            game.cast_terrain(&b, 5, 4, second).unwrap();
+            assert_eq!(game.state()["last"]["explosion"], true);
+            assert_eq!(game.wizards[2].hp, old_hp - EXPLOSION_DAMAGE);
+            assert_eq!(game.wizards[3].hp, MAX_HP - EXPLOSION_DAMAGE);
+            assert!(game.wizards[2..].iter().all(|w| w.burning));
+            assert_eq!(game.terrain.len(), affected_tiles.len());
+            assert!(game.terrain.iter().all(|effect| effect.spell == Spell::Fireball && effect.expires == 5));
+            for _ in 0..4 {
+                let current = game.current().unwrap().to_owned();
+                game.end_by_player(&current).unwrap();
+            }
+            assert!(game.terrain.is_empty());
+            assert_eq!(game.wizards[3].hp, MAX_HP - EXPLOSION_DAMAGE - BURN_DAMAGE);
+        }
+    }
+
+
+    #[test]
+    fn terrain_cross_applies_contact_effect_to_enemy_occupied_arms() {
+        let mut rng = StdRng::seed_from_u64(43);
+        for spell in [Spell::Fireball, Spell::Poison] {
+            let mut game = Game::default();
+            game.start(&keys(3), &mut rng).unwrap();
+            game.map = Map::new(MAP_SIZE, MAP_SIZE);
+            (game.wizards[0].x, game.wizards[0].y) = (4, 3);
+            (game.wizards[1].x, game.wizards[1].y) = (3, 4);
+            (game.wizards[2].x, game.wizards[2].y) = (5, 4);
+            let caster = game.wizards[0].key.clone();
+            assert!(game.terrain_footprint(4, 4, spell).contains(&(3, 4)));
+            assert!(game.terrain_footprint(4, 4, spell).contains(&(5, 4)));
+            game.cast_terrain(&caster, 4, 4, spell).unwrap();
+            assert_eq!(game.state()["last"]["affected"].as_array().unwrap().len(), 2);
+            assert_eq!(game.wizards[0].hp, MAX_HP);
+            for wizard in &game.wizards[1..] {
+                if spell == Spell::Fireball {
+                    assert_eq!(wizard.hp, MAX_HP - BURN_DAMAGE);
+                    assert!(wizard.burning);
+                } else {
+                    assert_eq!(wizard.hp, MAX_HP - POISON_DAMAGE);
+                    assert_eq!(wizard.poison_turns, 1);
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn fire_spreads_in_a_cross_and_skips_water_and_the_caster() {
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (8, 8);
+        let caster = game.wizards[0].key.clone();
+        game.map.grid[4][5] = Tile::Water;
+        game.cast_terrain(&caster, 4, 4, Spell::Fireball).unwrap();
+        let tiles: std::collections::BTreeSet<_> = game.terrain.iter().map(|e| (e.x, e.y)).collect();
+        assert_eq!(tiles, [(3, 4), (4, 4), (4, 5)].into_iter().collect());
+    }
+
+
+    #[test]
+    fn fire_burns_once_next_turn_even_after_leaving_the_tile() {
+        let mut rng = StdRng::seed_from_u64(40);
+        let mut game = Game::default();
+        game.start(&keys(2), &mut rng).unwrap();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 3);
+        (game.wizards[1].x, game.wizards[1].y) = (3, 4);
+        let a = game.wizards[0].key.clone();
+        let b = game.wizards[1].key.clone();
+        game.cast_terrain(&a, 4, 4, Spell::Fireball).unwrap();
+        game.end_by_player(&a).unwrap();
+        game.step(&b, 2, 4).unwrap();
+
+        assert_eq!(game.wizards[1].hp, MAX_HP - 2 * BURN_DAMAGE);
+        assert!(!game.wizards[1].burning);
+        game.end_by_player(&b).unwrap();
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP - 2 * BURN_DAMAGE);
+        assert!(!game.wizards[1].burning);
+        game.end_by_player(&b).unwrap();
+        game.end_by_player(&a).unwrap();
+        assert_eq!(game.wizards[1].hp, MAX_HP - 2 * BURN_DAMAGE);
+    }
+
 
     #[test]
     fn fire_damages_on_each_entry_and_interrupts_a_lethal_path() {
@@ -1033,7 +1628,7 @@ mod tests {
         game.cast_terrain(&a, 4, 4, Spell::Fireball).unwrap();
         game.end_by_player(&a).unwrap();
         game.step(&b, 4, 4).unwrap();
-        assert_eq!(game.wizards[1].hp, MAX_HP - BURN_DAMAGE);
+        assert_eq!(game.wizards[1].hp, MAX_HP - 3 * BURN_DAMAGE);
         game.step(&b, 3, 4).unwrap();
         game.wizards[1].hp = BURN_DAMAGE;
         game.move_points = MOVE_POINTS;
@@ -1042,6 +1637,10 @@ mod tests {
         assert_eq!(game.wizards[1].x, 4);
         assert_eq!(game.state()["last"]["path"], json!([[3, 4], [4, 4]]));
         assert_eq!(game.current(), Some(c.as_str()));
+        game.end_by_player(&c).unwrap();
+        assert!(!game.terrain.is_empty());
+        game.end_by_player(&a).unwrap();
+        assert!(!game.terrain.is_empty());
         game.end_by_player(&c).unwrap();
         assert!(game.terrain.is_empty());
     }
@@ -1052,7 +1651,7 @@ mod tests {
         map.elevations = vec![vec![0, 2, 2], vec![0, 1, 2]];
         assert!(!map.can_step((0, 0), (1, 0)));
         assert!(!map.can_step((1, 0), (0, 0)));
-        let reachable = map.reachable(0, 0, 4, &|_, _| false);
+        let reachable = map.reachable(0, 0, 4, &|_, _| false, &|_, _| 1);
         assert_eq!(reachable.get(&(1, 0)), Some(&3));
         assert_eq!(reachable.get(&(1, 1)), Some(&2));
     }
@@ -1090,7 +1689,7 @@ mod tests {
         for index in 0..4 {
             let map = Map::arena(index);
             for (x, y) in SPAWNS {
-                let reachable = map.reachable(x, y, 20, &|_, _| false);
+                let reachable = map.reachable(x, y, 20, &|_, _| false, &|_, _| 1);
                 for (other_x, other_y) in SPAWNS {
                     if (other_x, other_y) != (x, y) {
                         assert!(reachable.contains_key(&(other_x, other_y)), "arena {index}: spawn ({x}, {y}) cannot reach ({other_x}, {other_y})");
@@ -1111,9 +1710,9 @@ mod tests {
         (game.wizards[1].x, game.wizards[1].y) = (4, 4);
 
         let spell = Spell::parse("arcane_blade").unwrap();
-        assert_eq!(spell.hit_chance(0), 0.8);
-        assert!((spell.hit_chance(1) - 0.81).abs() < f64::EPSILON);
-        assert_eq!(spell.hit_chance(50), 1.0);
+        assert_eq!(spell.hit_chance(0, 0), 80);
+        assert_eq!(spell.hit_chance(1, 0), 81);
+        assert_eq!(spell.hit_chance(50, 0), 95);
         assert_eq!(game.targets()[0]["arcane_blade"], "out of range");
         assert!(game.attack(&caster, &target, spell, rng).is_err());
         assert!(game.cast_terrain(&caster, 2, 3, spell).is_err());
@@ -1125,7 +1724,7 @@ mod tests {
         assert!(game.attack_used);
         assert_eq!(game.last.as_ref().unwrap()["spell"], "arcane_blade");
         assert_eq!(game.wizards[0].accuracy_bonus, 1);
-        assert!((spell.hit_chance(game.wizards[0].accuracy_bonus) - 0.81).abs() < f64::EPSILON);
+        assert_eq!(spell.hit_chance(game.wizards[0].accuracy_bonus, 0), 81);
     }
 
     #[test]
