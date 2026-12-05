@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 68;
+const VERSION: u64 = 72;
 const BUNDLE: &str = include_str!("index.html");
 
 fn manifest() -> AppManifest {
@@ -71,6 +71,7 @@ struct Table {
     channel_id: Id,
     game: Game,
     players: Vec<String>,
+    audience: Vec<String>,
 }
 
 #[tokio::main]
@@ -130,7 +131,7 @@ async fn run(server: &str, id: &BotIdentity) -> Result<(), Box<dyn std::error::E
                 let now = Instant::now();
                 for (&instance_id, table) in &mut tables {
                     if table.game.expire_turn(now) {
-                        bot.activity_send(instance_id, None, &table.game.state().to_string()).await?;
+                        send_table(&mut bot, instance_id, table).await?;
                     }
                 }
             }
@@ -158,6 +159,7 @@ fn sync(
             channel_id,
             game: Game::default(),
             players: Vec::new(),
+            audience: Vec::new(),
         });
         let gone: Vec<String> = table
             .game
@@ -171,6 +173,7 @@ fn sync(
         }
 
         table.players = players;
+        table.audience = instance.participants.iter().map(|p| p.pubkey.clone()).collect();
         changed.push(instance.id);
     }
     changed
@@ -209,10 +212,14 @@ async fn act(
             (Some(x), Some(y), Some(spell)) => table.game.cast_terrain(from, x, y, spell),
             _ => Err("choose a terrain tile and a spell".into()),
         },
+        Some("fuse") => match msg["spell"].as_str().and_then(game::Spell::parse) {
+            Some(spell) => table.game.fuse_cards(from, spell),
+            None => Err("choose two matching spell cards".into()),
+        },
         Some("shield") => table.game.shield(from),
         Some("end") => table.game.end_by_player(from),
         Some("hello") => {
-            let state = table.game.state().to_string();
+            let state = table.game.state_for(from).to_string();
             bot.activity_send(instance_id, Some(from), &state).await?;
             return Ok(());
         }
@@ -234,8 +241,19 @@ async fn broadcast(
     instance_id: Id,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(t) = tables.get(&instance_id) {
-        bot.activity_send(instance_id, None, &t.game.state().to_string())
-            .await?;
+        send_table(bot, instance_id, t).await?;
+    }
+    Ok(())
+}
+
+async fn send_table(
+    bot: &mut Bot,
+    instance_id: Id,
+    table: &Table,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for viewer in &table.audience {
+        let state = table.game.state_for(viewer).to_string();
+        bot.activity_send(instance_id, Some(viewer), &state).await?;
     }
     Ok(())
 }
