@@ -16,7 +16,7 @@ const FUSED_FIREBALL_CRIT_CAP: i32 = 23;
 const CONDUCTION_DAMAGE: i32 = 3;
 const POISON_TURNS: u8 = 2;
 const TERRAIN_ROUNDS: u64 = 2;
-const SHIELD_CHARGES: u8 = 3;
+const SPEAR_BONUS_DAMAGE: i32 = 3;
 const HAND_SIZE: usize = 3;
 const FUSION_ACCURACY: u8 = 5;
 
@@ -423,12 +423,16 @@ pub enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Card {
+pub(crate) enum Card {
     Spell(Spell),
     Shield,
 }
 
 impl Card {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        if name == "shield" { Some(Self::Shield) } else { Spell::parse(name).map(Self::Spell) }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Spell(spell) => spell.name(),
@@ -442,7 +446,7 @@ struct SpellDeck {
     draw: Vec<Card>,
     hand: Vec<Card>,
     discard: Vec<Card>,
-    fused: Option<Spell>,
+    fused: Option<Card>,
     rng: StdRng,
 }
 
@@ -476,22 +480,21 @@ impl SpellDeck {
         Ok(())
     }
 
-    fn fuse(&mut self, spell: Spell) -> Result<(), String> {
+    fn fuse(&mut self, card: Card) -> Result<(), String> {
         if self.fused.is_some() {
             return Err("you already fused a card this turn".into());
         }
-        let copies = self.hand.iter().filter(|&&card| card == Card::Spell(spell)).count();
+        let copies = self.hand.iter().filter(|&&held| held == card).count();
         if copies < 2 {
             return Err("fusion needs two copies of the same spell".into());
         }
-        self.fused = Some(spell);
+        self.fused = Some(card);
         Ok(())
     }
 
-    fn play_spell(&mut self, spell: Spell) -> Result<bool, String> {
-        let card = Card::Spell(spell);
+    fn play_card(&mut self, card: Card) -> Result<bool, String> {
         self.play(card)?;
-        let fused = self.fused == Some(spell);
+        let fused = self.fused == Some(card);
         if fused {
             self.play(card)?;
             self.fused = None;
@@ -504,11 +507,6 @@ impl SpellDeck {
         self.fused = None;
     }
 
-    fn exhaust_shields(&mut self) {
-        for pile in [&mut self.draw, &mut self.hand, &mut self.discard] {
-            pile.retain(|card| *card != Card::Shield);
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -524,8 +522,14 @@ pub struct Wizard {
     poison_turns: u8,
     burning: bool,
     shielded: bool,
-    shield_charges: u8,
+    reinforced_shield: bool,
     deck: SpellDeck,
+}
+
+impl Wizard {
+    fn block_spell(&mut self) -> bool {
+        self.reinforced_shield || std::mem::take(&mut self.shielded)
+    }
 }
 
 /// One instance of the game. Every roll happens here, on the bot: a page that
@@ -611,7 +615,7 @@ impl Game {
                 poison_turns: 0,
                 burning: false,
                 shielded: false,
-                shield_charges: SHIELD_CHARGES,
+                reinforced_shield: false,
                 deck: SpellDeck::new(StdRng::from_rng(&mut *rng).expect("game RNG seeds the deck")),
             })
             .collect();
@@ -829,10 +833,10 @@ impl Game {
     }
 
 
-    pub fn fuse_cards(&mut self, by: &str, spell: Spell) -> Result<(), String> {
+    pub(crate) fn fuse_cards(&mut self, by: &str, card: Card) -> Result<(), String> {
         if self.current() != Some(by) { return Err("it isn't your turn".into()); }
         if self.attack_used { return Err("already cast a spell this turn".into()); }
-        self.wizards[self.turn].deck.fuse(spell)?;
+        self.wizards[self.turn].deck.fuse(card)?;
         self.last = None;
         self.seq += 1;
         Ok(())
@@ -850,7 +854,7 @@ impl Game {
             Spell::Lightning => "lightning",
             _ => return Err("that spell only targets wizards".into()),
         };
-        let fused = self.wizards[self.turn].deck.play_spell(spell)?;
+        let fused = self.wizards[self.turn].deck.play_card(Card::Spell(spell))?;
         let (tiles, explosion, neutralized) = self.terrain_area(x, y, spell);
         if spell == Spell::Freeze {
             for &(tx, ty) in &tiles {
@@ -886,7 +890,7 @@ impl Game {
             }
             let hp_before = wizard.hp;
             let canceled = neutralized.contains(&(wizard.x, wizard.y));
-            let blocked = spell == Spell::Lightning && std::mem::take(&mut wizard.shielded);
+            let blocked = wizard.reinforced_shield || (spell == Spell::Lightning && wizard.block_spell());
             let wet_combo = spell == Spell::Lightning && !blocked && wizard.wet_turns > 0;
             let conducts = spell == Spell::Lightning && !blocked
                 && (wet_combo || Self::conductive(self.map.tile_at(wizard.x, wizard.y)));
@@ -1031,7 +1035,7 @@ impl Game {
         if self.attack_used {
             return Err("already attacked this turn".into());
         }
-        let fused = self.wizards[i].deck.play_spell(spell)?;
+        let fused = self.wizards[i].deck.play_card(Card::Spell(spell))?;
         self.attack_used = true;
         let caster_accuracy = self.wizards[i].accuracy_bonus;
         let height_bonus = self.height_bonus(&self.wizards[i], &self.wizards[t]);
@@ -1039,7 +1043,7 @@ impl Game {
         let chance = spell.hit_chance(accuracy, height_bonus);
         let (name, die, rolled_damage, edge_roll) = spell.roll(rng, chance);
         self.wizards[i].accuracy_bonus = (caster_accuracy + 1).min(100);
-        let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
+        let blocked = rolled_damage > 0 && self.wizards[t].block_spell();
         let position = (self.wizards[t].x, self.wizards[t].y);
         let hit = !blocked && rolled_damage > 0;
         let wet_combo = hit && self.wizards[t].wet_turns > 0 && matches!(spell, Spell::Lightning | Spell::Freeze);
@@ -1051,7 +1055,11 @@ impl Game {
         let damage = if blocked {
             0
         } else {
-            let damage = spell_damage(rolled_damage + if conducts { CONDUCTION_DAMAGE } else { 0 }, fused);
+            let damage = if fused && spell == Spell::ArcaneBlade {
+                rolled_damage + SPEAR_BONUS_DAMAGE
+            } else {
+                spell_damage(rolled_damage + if conducts { CONDUCTION_DAMAGE } else { 0 }, fused)
+            };
             if spell == Spell::Fireball && fused && die == 20 {
                 damage.min(FUSED_FIREBALL_CRIT_CAP)
             } else {
@@ -1111,21 +1119,15 @@ impl Game {
             return Err("already cast a spell this turn".into());
         }
         let wizard = &mut self.wizards[self.turn];
-        if wizard.shielded {
+        if wizard.shielded && wizard.deck.fused != Some(Card::Shield) {
             return Err("your shield is already active".into());
         }
-        if wizard.shield_charges == 0 {
-            return Err("no Shield charges left".into());
-        }
-        wizard.deck.play(Card::Shield)?;
-        wizard.shield_charges -= 1;
-        if wizard.shield_charges == 0 {
-            wizard.deck.exhaust_shields();
-        }
+        let fused = wizard.deck.play_card(Card::Shield)?;
         wizard.shielded = true;
+        wizard.reinforced_shield = fused;
         self.attack_used = true;
         self.seq += 1;
-        let action = json!({ "k": "shield", "who": by, "seq": self.seq });
+        let action = json!({ "k": "shield", "who": by, "seq": self.seq, "fused": fused });
         self.note(action.clone());
         self.last = Some(action);
         Ok(())
@@ -1194,6 +1196,7 @@ impl Game {
             self.turn_serial += step as u64;
             self.expire_terrain();
             let wizard = &mut self.wizards[next];
+            if std::mem::take(&mut wizard.reinforced_shield) { wizard.shielded = false; }
             wizard.wet_turns = wizard.wet_turns.saturating_sub(1);
             let burning = std::mem::take(&mut wizard.burning);
             let poisoned = wizard.poison_turns > 0;
@@ -1253,7 +1256,7 @@ impl Game {
                 "hand": if self.current() == Some(viewer) {
                     wizard.deck.hand.iter().map(|card| card.name()).collect::<Vec<_>>()
                 } else { Vec::new() },
-                "fused": if self.current() == Some(viewer) { wizard.deck.fused.map(Spell::name) } else { None },
+                "fused": if self.current() == Some(viewer) { wizard.deck.fused.map(Card::name) } else { None },
                 "draw": wizard.deck.draw.len(),
                 "discard": wizard.deck.discard.len(),
             });
@@ -1275,7 +1278,7 @@ impl Game {
             "elevations": self.map.elevations,
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
-                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chill_penalty > 0, "wet": w.wet_turns > 0, "poison_turns": w.poison_turns, "burning": w.burning, "shielded": w.shielded, "shield_charges": w.shield_charges,
+                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chill_penalty > 0, "wet": w.wet_turns > 0, "poison_turns": w.poison_turns, "burning": w.burning, "shielded": w.shielded, "reinforced_shield": w.reinforced_shield,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
             "turn_remaining_ms": (self.phase == Phase::Playing)
@@ -1364,12 +1367,12 @@ mod tests {
         let fire = Card::Spell(Spell::Fireball);
         let freeze = Card::Spell(Spell::Freeze);
         game.wizards[0].deck.hand = vec![fire, freeze, fire];
-        assert!(game.fuse_cards(&second, Spell::Fireball).is_err());
-        assert!(game.fuse_cards(&first, Spell::Freeze).is_err());
-        game.fuse_cards(&first, Spell::Fireball).unwrap();
+        assert!(game.fuse_cards(&second, Card::Spell(Spell::Fireball)).is_err());
+        assert!(game.fuse_cards(&first, Card::Spell(Spell::Freeze)).is_err());
+        game.fuse_cards(&first, Card::Spell(Spell::Fireball)).unwrap();
         assert_eq!(game.state_for(&first)["cards"]["fused"], "fireball");
         assert!(game.state_for(&second)["cards"]["fused"].is_null());
-        assert!(game.fuse_cards(&first, Spell::Fireball).is_err());
+        assert!(game.fuse_cards(&first, Card::Spell(Spell::Fireball)).is_err());
         assert!(game.cast_terrain(&first, -1, -1, Spell::Fireball).is_err());
         assert!(!game.attack_used);
         assert_eq!(game.wizards[0].deck.hand.len(), 3);
@@ -1403,7 +1406,7 @@ mod tests {
             let (_, die, damage, _) = Spell::Fireball.roll(&mut rng.clone(), 55);
             die == 20 && damage == 22
         }).unwrap();
-        game.fuse_cards(&first, Spell::Fireball).unwrap();
+        game.fuse_cards(&first, Card::Spell(Spell::Fireball)).unwrap();
         game.attack(&first, &second, Spell::Fireball, &mut rng).unwrap();
         assert_eq!(game.last.as_ref().unwrap()["damage"], 23);
         assert_eq!(game.wizards[1].hp, 1);
@@ -1538,7 +1541,7 @@ mod tests {
         game.wizards[0].deck.hand = vec![Card::Spell(Spell::Fireball); 2];
         let (footprint, _, _) = game.terrain_area(5, 4, Spell::Fireball);
 
-        game.fuse_cards(&first, Spell::Fireball).unwrap();
+        game.fuse_cards(&first, Card::Spell(Spell::Fireball)).unwrap();
         game.cast_terrain(&first, 5, 4, Spell::Fireball).unwrap();
         assert_eq!(game.last.as_ref().unwrap()["fused"], true);
         assert_eq!(game.terrain.len(), footprint.len());
@@ -1696,7 +1699,73 @@ mod tests {
     }
 
     #[test]
-    fn shield_has_three_independent_charges_and_resets_on_rematch() {
+    fn every_matching_card_pair_can_fuse_and_consumes_two_copies() {
+        for name in ["fireball", "freeze", "arcane_blade", "poison", "water", "lightning", "shield"] {
+            let card = Card::parse(name).unwrap();
+            let mut deck = SpellDeck::new(StdRng::seed_from_u64(7));
+            deck.hand = vec![card];
+            assert!(deck.fuse(card).is_err());
+            deck.hand.push(card);
+            deck.fuse(card).unwrap();
+            assert_eq!(deck.play_card(card), Ok(true));
+            assert!(deck.hand.is_empty());
+            assert_eq!(deck.discard, vec![card; 2]);
+            assert_eq!(deck.fused, None);
+        }
+    }
+
+    #[test]
+    fn reinforced_shield_blocks_direct_and_ground_casts_until_the_owners_turn() {
+        let mut game = Game::default();
+        game.start(&keys(3), &mut StdRng::seed_from_u64(7)).unwrap();
+        let players: Vec<_> = game.wizards.iter().map(|w| w.key.clone()).collect();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        for (wizard, (x, y)) in game.wizards.iter_mut().zip([(5, 5), (4, 5), (5, 4)]) {
+            (wizard.x, wizard.y) = (x, y);
+        }
+        game.wizards[0].deck.hand = vec![Card::Shield; 2];
+        game.fuse_cards(&players[0], Card::Shield).unwrap();
+        game.shield(&players[0]).unwrap();
+        assert!(game.wizards[0].reinforced_shield);
+        assert_eq!(game.wizards[0].deck.discard, vec![Card::Shield; 2]);
+        game.end_by_player(&players[0]).unwrap();
+
+        hold_card(&mut game, Card::Spell(Spell::ArcaneBlade));
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+        game.attack(&players[1], &players[0], Spell::ArcaneBlade, &mut hit).unwrap();
+        assert_eq!(game.last.as_ref().unwrap()["blocked"], true);
+        game.end_by_player(&players[1]).unwrap();
+
+        hold_card(&mut game, Card::Spell(Spell::Fireball));
+        game.cast_terrain(&players[2], 5, 5, Spell::Fireball).unwrap();
+        assert_eq!(game.last.as_ref().unwrap()["affected"][0]["blocked"], true);
+        assert_eq!(game.wizards[0].hp, MAX_HP);
+        assert!(!game.wizards[0].burning);
+        game.end_by_player(&players[2]).unwrap();
+        assert!(!game.wizards[0].shielded);
+        assert!(!game.wizards[0].reinforced_shield);
+    }
+
+    #[test]
+    fn arcane_spear_adds_three_damage_and_keeps_the_fusion_accuracy_bonus() {
+        let mut game = Game::default();
+        game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+        let (first, second) = (game.wizards[0].key.clone(), game.wizards[1].key.clone());
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+        game.wizards[0].deck.hand = vec![Card::Spell(Spell::ArcaneBlade); 2];
+        game.fuse_cards(&first, Card::Spell(Spell::ArcaneBlade)).unwrap();
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+        let (_, _, base, _) = Spell::ArcaneBlade.roll(&mut hit.clone(), 85);
+        game.attack(&first, &second, Spell::ArcaneBlade, &mut hit).unwrap();
+        let cast = game.last.as_ref().unwrap();
+        assert_eq!(cast["damage"], base + 3);
+        assert_eq!(cast["hit_chance"], 85);
+    }
+
+    #[test]
+    fn shield_can_be_played_more_than_three_times() {
         let mut rng = StdRng::seed_from_u64(54);
         let mut game = Game::default();
         let players = keys(2);
@@ -1706,22 +1775,16 @@ mod tests {
         (game.wizards[0].x, game.wizards[0].y) = (3, 3);
         (game.wizards[1].x, game.wizards[1].y) = (4, 3);
         let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
-        for remaining in (0..SHIELD_CHARGES).rev() {
+        for _ in 0..4 {
             hold_card(&mut game, Card::Shield);
             game.shield(&first).unwrap();
-            assert_eq!(game.wizards[0].shield_charges, remaining);
             game.end_by_player(&first).unwrap();
             hold_card(&mut game, Card::Spell(Spell::ArcaneBlade));
             game.attack(&second, &first, Spell::ArcaneBlade, &mut hit).unwrap();
             assert!(!game.wizards[0].shielded);
             game.end_by_player(&second).unwrap();
         }
-        assert_eq!(game.shield(&first), Err("no Shield charges left".into()));
         assert!(!game.attack_used);
-        assert_eq!(game.wizards[1].shield_charges, SHIELD_CHARGES);
-        game.forfeit(&second);
-        game.start(&players, &mut rng).unwrap();
-        assert!(game.wizards.iter().all(|wizard| wizard.shield_charges == SHIELD_CHARGES));
     }
 
     #[test]
