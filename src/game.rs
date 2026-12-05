@@ -11,6 +11,9 @@ const BURN_DAMAGE: i32 = 3;
 const EXPLOSION_DAMAGE: i32 = 2 * BURN_DAMAGE;
 const POISON_DAMAGE: i32 = 2;
 const FROST_DAMAGE: i32 = 2;
+const GROUND_LIGHTNING_DAMAGE: i32 = 2;
+const FUSED_FIREBALL_CRIT_CAP: i32 = 23;
+const CONDUCTION_DAMAGE: i32 = 3;
 const POISON_TURNS: u8 = 2;
 const TERRAIN_ROUNDS: u64 = 2;
 const SHIELD_CHARGES: u8 = 3;
@@ -26,6 +29,8 @@ pub enum Spell {
     Freeze,
     ArcaneBlade,
     Poison,
+    Water,
+    Lightning,
 }
 
 impl Spell {
@@ -35,6 +40,8 @@ impl Spell {
             Self::Freeze => "freeze",
             Self::ArcaneBlade => "arcane_blade",
             Self::Poison => "poison",
+            Self::Water => "water",
+            Self::Lightning => "lightning",
         }
     }
 
@@ -44,6 +51,8 @@ impl Spell {
             "freeze" => Some(Self::Freeze),
             "arcane_blade" => Some(Self::ArcaneBlade),
             "poison" => Some(Self::Poison),
+            "water" => Some(Self::Water),
+            "lightning" => Some(Self::Lightning),
             _ => None,
         }
     }
@@ -53,7 +62,8 @@ impl Spell {
             Self::Fireball => 4,
             Self::Freeze => 3,
             Self::ArcaneBlade => 1,
-            Self::Poison => 3,
+            Self::Poison | Self::Water => 3,
+            Self::Lightning => 4,
         }
     }
 
@@ -73,6 +83,8 @@ impl Spell {
             Self::Freeze => 60,
             Self::ArcaneBlade => 80,
             Self::Poison => 65,
+            Self::Water => 70,
+            Self::Lightning => 55,
         }
     }
 
@@ -86,6 +98,8 @@ impl Spell {
             Self::Freeze => ("freeze", 5..=7),
             Self::ArcaneBlade => ("arcane_blade", 6..=8),
             Self::Poison => ("poison", 3..=5),
+            Self::Water => ("water", 4..=6),
+            Self::Lightning => ("lightning", 5..=8),
         };
         let die = rng.gen_range(1..=20);
         let cutoff = 20 - chance / 5;
@@ -436,7 +450,8 @@ impl SpellDeck {
     fn new(mut rng: StdRng) -> Self {
         let mut draw = [
             Card::Spell(Spell::Fireball), Card::Spell(Spell::Freeze),
-            Card::Spell(Spell::Poison), Card::Spell(Spell::ArcaneBlade), Card::Shield,
+            Card::Spell(Spell::Poison), Card::Spell(Spell::ArcaneBlade),
+            Card::Spell(Spell::Water), Card::Spell(Spell::Lightning), Card::Shield,
         ].repeat(2);
         draw.shuffle(&mut rng);
         Self { draw, hand: Vec::new(), discard: Vec::new(), fused: None, rng }
@@ -504,7 +519,8 @@ pub struct Wizard {
     pub x: i32,
     pub y: i32,
     pub accuracy_bonus: u8,
-    chilled: bool,
+    chill_penalty: i32,
+    wet_turns: u8,
     poison_turns: u8,
     burning: bool,
     shielded: bool,
@@ -590,7 +606,8 @@ impl Game {
                 x: SPAWNS[i].0,
                 y: SPAWNS[i].1,
                 accuracy_bonus: 0,
-                chilled: false,
+                chill_penalty: 0,
+                wet_turns: 0,
                 poison_turns: 0,
                 burning: false,
                 shielded: false,
@@ -700,6 +717,10 @@ impl Game {
                 "freeze": self.spell_obstacle(caster, (w.x, w.y), Spell::Freeze),
                 "arcane_blade": self.spell_obstacle(caster, (w.x, w.y), Spell::ArcaneBlade),
                 "poison": self.spell_obstacle(caster, (w.x, w.y), Spell::Poison),
+                "water": self.spell_obstacle(caster, (w.x, w.y), Spell::Water),
+                "lightning": self.spell_obstacle(caster, (w.x, w.y), Spell::Lightning),
+                "conductive": Self::conductive(self.map.tile_at(w.x, w.y)),
+                "wet": w.wet_turns > 0,
             }))
             .collect()
     }
@@ -709,7 +730,7 @@ impl Game {
             return Vec::new();
         }
         let mut caster = self.wizards[self.turn].clone();
-        let spells = [Spell::Fireball, Spell::Freeze, Spell::ArcaneBlade, Spell::Poison];
+        let spells = [Spell::Fireball, Spell::Freeze, Spell::ArcaneBlade, Spell::Poison, Spell::Water, Spell::Lightning];
         reachable.keys().map(|&(x, y)| {
             (caster.x, caster.y) = (x, y);
             let targets: Vec<_> = self.wizards.iter().enumerate()
@@ -729,7 +750,8 @@ impl Game {
 
     fn terrain_supports(&self, x: i32, y: i32, spell: Spell) -> bool {
         match self.map.tile_at(x, y) {
-            Some(Tile::Grass | Tile::Path | Tile::Bridge) => spell != Spell::ArcaneBlade,
+            Some(Tile::Grass | Tile::Path | Tile::Bridge) => !matches!(spell, Spell::ArcaneBlade | Spell::Water),
+            Some(Tile::Ice | Tile::Water) if spell == Spell::Lightning => true,
             Some(Tile::Water) => spell == Spell::Freeze,
             Some(Tile::Ice) => spell == Spell::Fireball && self.terrain.iter().any(|e|
                 e.spell == Spell::Freeze && (e.x, e.y) == (x, y) && e.expires > self.turn_serial),
@@ -740,6 +762,12 @@ impl Game {
     fn terrain_footprint(&self, x: i32, y: i32, spell: Spell) -> Vec<(i32, i32)> {
         let caster = &self.wizards[self.turn];
         let mut tiles = vec![(x, y)];
+        if spell == Spell::Lightning {
+            tiles.extend([(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter()
+                .map(|(dx, dy)| (x + dx, y + dy))
+                .filter(|&(nx, ny)| (nx, ny) != (caster.x, caster.y) && self.terrain_supports(nx, ny, spell)));
+            return tiles;
+        }
         tiles.extend(self.map.neighbors(x, y).filter(|&(nx, ny)| {
             self.terrain_supports(nx, ny, spell)
                 && !self.terrain.iter().any(|effect| (effect.x, effect.y) == (nx, ny) && !spell.reacts_with(effect.spell) && !spell.neutralizes(effect.spell))
@@ -771,7 +799,7 @@ impl Game {
 
     fn terrain_obstacle(&self, x: i32, y: i32, spell: Spell) -> Option<&'static str> {
         if !self.terrain_supports(x, y, spell) { return Some("that spell cannot affect this tile"); }
-        if self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y) && !spell.reacts_with(effect.spell) && !spell.neutralizes(effect.spell)) {
+        if spell != Spell::Lightning && self.terrain.iter().any(|effect| (effect.x, effect.y) == (x, y) && !spell.reacts_with(effect.spell) && !spell.neutralizes(effect.spell)) {
             return Some("that tile is already affected");
         }
         let caster = &self.wizards[self.turn];
@@ -819,7 +847,8 @@ impl Game {
             Spell::Freeze => "freeze",
             Spell::Fireball => "fireball",
             Spell::Poison => "poison",
-            Spell::ArcaneBlade => return Err("Arcane Blade only targets wizards".into()),
+            Spell::Lightning => "lightning",
+            _ => return Err("that spell only targets wizards".into()),
         };
         let fused = self.wizards[self.turn].deck.play_spell(spell)?;
         let (tiles, explosion, neutralized) = self.terrain_area(x, y, spell);
@@ -830,22 +859,24 @@ impl Game {
                 }
             }
         }
-        let residue = if explosion { Spell::Fireball } else { spell };
-        let rounds = if explosion { 1 } else { TERRAIN_ROUNDS };
-        let expires = self.turn_serial + rounds * self.wizards.len() as u64;
         self.attack_used = true;
         self.seq += 1;
-        let cast_id = self.seq;
-        self.terrain.retain_mut(|effect| {
-            let tile = (effect.x, effect.y);
-            if neutralized.contains(&tile) && self.map.tile_at(effect.x, effect.y) == Some(Tile::Ice) {
-                effect.expires = self.turn_serial;
-                return true;
-            }
-            !tiles.contains(&tile)
-        });
-        self.terrain.extend(tiles.iter().filter(|tile| !neutralized.contains(tile))
-            .map(|&(x, y)| TerrainEffect { cast_id, owner: self.turn, x, y, spell: residue, fused, expires }));
+        if spell != Spell::Lightning {
+            let residue = if explosion { Spell::Fireball } else { spell };
+            let rounds = if explosion { 1 } else { TERRAIN_ROUNDS };
+            let expires = self.turn_serial + rounds * self.wizards.len() as u64;
+            let cast_id = self.seq;
+            self.terrain.retain_mut(|effect| {
+                let tile = (effect.x, effect.y);
+                if neutralized.contains(&tile) && self.map.tile_at(effect.x, effect.y) == Some(Tile::Ice) {
+                    effect.expires = self.turn_serial;
+                    return true;
+                }
+                !tiles.contains(&tile)
+            });
+            self.terrain.extend(tiles.iter().filter(|tile| !neutralized.contains(tile))
+                .map(|&(x, y)| TerrainEffect { cast_id, owner: self.turn, x, y, spell: residue, fused, expires }));
+        }
         let mut affected = Vec::new();
         let mut fallen = Vec::new();
         for (i, wizard) in self.wizards.iter_mut().enumerate() {
@@ -855,7 +886,18 @@ impl Game {
             }
             let hp_before = wizard.hp;
             let canceled = neutralized.contains(&(wizard.x, wizard.y));
-            let damage = if explosion && !canceled {
+            let blocked = spell == Spell::Lightning && std::mem::take(&mut wizard.shielded);
+            let wet_combo = spell == Spell::Lightning && !blocked && wizard.wet_turns > 0;
+            let conducts = spell == Spell::Lightning && !blocked
+                && (wet_combo || Self::conductive(self.map.tile_at(wizard.x, wizard.y)));
+            let damage = if blocked {
+                0
+            } else if spell == Spell::Lightning {
+                if wet_combo { wizard.wet_turns = 0; }
+                let damage = spell_damage(GROUND_LIGHTNING_DAMAGE + if conducts { CONDUCTION_DAMAGE } else { 0 }, fused).min(wizard.hp);
+                wizard.hp -= damage;
+                damage
+            } else if explosion && !canceled {
                 let damage = spell_damage(EXPLOSION_DAMAGE, fused).min(wizard.hp);
                 wizard.hp -= damage;
                 wizard.burning = true;
@@ -871,11 +913,12 @@ impl Game {
             } else {
                 Self::touch_hazard(wizard, spell, fused)
             };
-            if damage == 0 { continue; }
+            if damage == 0 && !blocked { continue; }
             let down = wizard.hp == 0;
             affected.push(json!({
                 "who": wizard.key, "x": wizard.x, "y": wizard.y, "hp_before": hp_before,
                 "damage": damage, "poisoned": !explosion && spell == Spell::Poison, "down": down,
+                "blocked": blocked, "conducts": conducts, "wet_combo": wet_combo,
             }));
             if down { fallen.push(wizard.key.clone()); }
         }
@@ -965,6 +1008,10 @@ impl Game {
         Ok(())
     }
 
+    fn conductive(tile: Option<Tile>) -> bool {
+        matches!(tile, Some(Tile::Water | Tile::Ice))
+    }
+
     pub fn attack(&mut self, by: &str, target: &str, spell: Spell, rng: &mut impl Rng) -> Result<(), String> {
         if self.current() != Some(by) {
             return Err("it isn't your turn".into());
@@ -993,9 +1040,42 @@ impl Game {
         let (name, die, rolled_damage, edge_roll) = spell.roll(rng, chance);
         self.wizards[i].accuracy_bonus = (caster_accuracy + 1).min(100);
         let blocked = rolled_damage > 0 && std::mem::take(&mut self.wizards[t].shielded);
-        let damage = if blocked { 0 } else { spell_damage(rolled_damage, fused) };
-        let chilled = spell == Spell::Freeze && damage > 0 && self.wizards[t].hp > damage;
-        self.wizards[t].chilled |= chilled;
+        let position = (self.wizards[t].x, self.wizards[t].y);
+        let hit = !blocked && rolled_damage > 0;
+        let wet_combo = hit && self.wizards[t].wet_turns > 0 && matches!(spell, Spell::Lightning | Spell::Freeze);
+        let conducts = spell == Spell::Lightning && hit
+            && (wet_combo || Self::conductive(self.map.tile_at(position.0, position.1)));
+        if wet_combo {
+            self.wizards[t].wet_turns = 0;
+        }
+        let damage = if blocked {
+            0
+        } else {
+            let damage = spell_damage(rolled_damage + if conducts { CONDUCTION_DAMAGE } else { 0 }, fused);
+            if spell == Spell::Fireball && fused && die == 20 {
+                damage.min(FUSED_FIREBALL_CRIT_CAP)
+            } else {
+                damage
+            }
+        };
+        let mut extinguished = false;
+        if spell == Spell::Water && damage > 0 {
+            extinguished = std::mem::take(&mut self.wizards[t].burning);
+            self.terrain.retain(|effect| {
+                let fire = effect.spell == Spell::Fireball && (effect.x, effect.y) == position;
+                extinguished |= fire;
+                !fire
+            });
+        }
+        let soaked = spell == Spell::Water && hit && self.wizards[t].hp > damage;
+        if soaked {
+            // Leave time for the caster to follow up in a two-player match.
+            self.wizards[t].wet_turns = 2;
+        }
+        let chill_penalty = if spell == Spell::Freeze && hit && self.wizards[t].hp > damage {
+            if wet_combo { 2 } else { 1 }
+        } else { 0 };
+        self.wizards[t].chill_penalty = self.wizards[t].chill_penalty.max(chill_penalty);
         let poisoned = spell == Spell::Poison && damage > 0 && self.wizards[t].hp > damage;
         if poisoned { self.wizards[t].poison_turns = POISON_TURNS; }
         let hp_before = self.wizards[t].hp;
@@ -1011,7 +1091,8 @@ impl Game {
             "damage": damage,
             "die": die, "critical": die == 20, "height_bonus": height_bonus, "hit_chance": chance,
             "edge_roll": edge_roll, "edge_needed": chance % 5,
-            "spell": name, "fused": fused, "chilled": chilled, "poisoned": poisoned, "blocked": blocked,
+            "spell": name, "fused": fused, "conducts": conducts, "extinguished": extinguished,
+            "wet_combo": wet_combo, "soaked": soaked, "chill_penalty": chill_penalty, "poisoned": poisoned, "blocked": blocked,
         });
         self.note(action.clone());
         if self.wizards[t].hp == 0 {
@@ -1113,6 +1194,7 @@ impl Game {
             self.turn_serial += step as u64;
             self.expire_terrain();
             let wizard = &mut self.wizards[next];
+            wizard.wet_turns = wizard.wet_turns.saturating_sub(1);
             let burning = std::mem::take(&mut wizard.burning);
             let poisoned = wizard.poison_turns > 0;
             wizard.poison_turns = wizard.poison_turns.saturating_sub(1);
@@ -1122,8 +1204,8 @@ impl Game {
             wizard.hp -= poison_damage;
             let down = wizard.hp == 0;
             let who = wizard.key.clone();
-            if !down && std::mem::take(&mut wizard.chilled) {
-                self.move_points -= 1;
+            if !down {
+                self.move_points -= std::mem::take(&mut wizard.chill_penalty);
             }
             if burn_damage > 0 {
                 self.note(json!({ "k": "burn_tick", "who": who, "damage": burn_damage }));
@@ -1193,7 +1275,7 @@ impl Game {
             "elevations": self.map.elevations,
             "wizards": self.wizards.iter().map(|w| json!({
                 "key": w.key, "hp": w.hp, "initiative": w.initiative,
-                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chilled, "poison_turns": w.poison_turns, "burning": w.burning, "shielded": w.shielded, "shield_charges": w.shield_charges,
+                "x": w.x, "y": w.y, "accuracy_bonus": w.accuracy_bonus, "chilled": w.chill_penalty > 0, "wet": w.wet_turns > 0, "poison_turns": w.poison_turns, "burning": w.burning, "shielded": w.shielded, "shield_charges": w.shield_charges,
             })).collect::<Vec<_>>(),
             "turn": self.current(),
             "turn_remaining_ms": (self.phase == Phase::Playing)
@@ -1213,7 +1295,7 @@ impl Game {
                 "turns": effect.expires.saturating_sub(self.turn_serial),
             })).collect::<Vec<_>>(),
             "terrain_targets": if self.phase == Phase::Playing && !self.attack_used {
-                [("fireball", Spell::Fireball), ("freeze", Spell::Freeze), ("poison", Spell::Poison)].into_iter().map(|(name, spell)| {
+                [("fireball", Spell::Fireball), ("freeze", Spell::Freeze), ("poison", Spell::Poison), ("lightning", Spell::Lightning)].into_iter().map(|(name, spell)| {
                     let tiles: Vec<_> = (0..self.map.height as i32).flat_map(|y| (0..self.map.width as i32).map(move |x| (x, y)))
                         .filter(|&(x, y)| self.terrain_obstacle(x, y, spell).is_none())
                         .map(|(x, y)| {
@@ -1258,17 +1340,17 @@ mod tests {
             (cards["hand"].as_array().unwrap().len(),
              cards["draw"].as_u64().unwrap(), cards["discard"].as_u64().unwrap())
         };
-        assert_eq!(stats(&game, &first), (3, 7, 0));
-        assert_eq!(stats(&game, &second), (0, 10, 0));
+        assert_eq!(stats(&game, &first), (3, 11, 0));
+        assert_eq!(stats(&game, &second), (0, 14, 0));
         assert!(game.state_for("spectator").get("cards").is_none());
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             game.end_by_player(&first).unwrap();
             assert_eq!(stats(&game, &first).0, 0);
             assert_eq!(stats(&game, &second).0, 3);
             game.end_by_player(&second).unwrap();
         }
-        assert_eq!(stats(&game, &first), (3, 7, 0));
+        assert_eq!(stats(&game, &first), (3, 11, 0));
     }
 
     #[test]
@@ -1306,6 +1388,143 @@ mod tests {
         assert_eq!(game.wizards[0].deck.discard, vec![fire, fire]);
         game.end_by_player(&first).unwrap();
         assert!(game.wizards[0].deck.fused.is_none());
+    }
+
+    #[test]
+    fn fused_fireball_critical_cannot_defeat_a_full_health_wizard() {
+        let mut game = Game::default();
+        game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+        let (first, second) = (game.wizards[0].key.clone(), game.wizards[1].key.clone());
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+        game.wizards[0].deck.hand = vec![Card::Spell(Spell::Fireball); 2];
+        let mut rng = (0..1000).map(StdRng::seed_from_u64).find(|rng| {
+            let (_, die, damage, _) = Spell::Fireball.roll(&mut rng.clone(), 55);
+            die == 20 && damage == 22
+        }).unwrap();
+        game.fuse_cards(&first, Spell::Fireball).unwrap();
+        game.attack(&first, &second, Spell::Fireball, &mut rng).unwrap();
+        assert_eq!(game.last.as_ref().unwrap()["damage"], 23);
+        assert_eq!(game.wizards[1].hp, 1);
+    }
+
+    #[test]
+    fn ground_lightning_hits_diagonals_and_preserves_existing_terrain() {
+        let mut game = Game::default();
+        game.start(&keys(4), &mut StdRng::seed_from_u64(7)).unwrap();
+        let caster = game.wizards[0].key.clone();
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        for (wizard, (x, y)) in game.wizards.iter_mut().zip([(3, 5), (5, 5), (6, 6), (5, 6)]) {
+            (wizard.x, wizard.y) = (x, y);
+        }
+        game.map.grid[5][5] = Tile::Ice;
+        game.terrain.push(TerrainEffect {
+            cast_id: 1, owner: 0, x: 5, y: 5, spell: Spell::Freeze, fused: false, expires: 20,
+        });
+        game.wizards[1].wet_turns = 2;
+        game.wizards[2].wet_turns = 2;
+        game.wizards[2].shielded = true;
+        assert_eq!(game.terrain_footprint(5, 5, Spell::Lightning),
+            vec![(5, 5), (4, 4), (6, 4), (4, 6), (6, 6)]);
+        hold_card(&mut game, Card::Spell(Spell::Lightning));
+        game.cast_terrain(&caster, 5, 5, Spell::Lightning).unwrap();
+
+        assert_eq!(game.wizards[1].hp, MAX_HP - GROUND_LIGHTNING_DAMAGE - CONDUCTION_DAMAGE);
+        assert_eq!(game.wizards[1].wet_turns, 0);
+        assert_eq!(game.wizards[2].hp, MAX_HP);
+        assert_eq!(game.wizards[2].wet_turns, 2);
+        assert!(!game.wizards[2].shielded);
+        assert_eq!(game.wizards[3].hp, MAX_HP);
+        assert_eq!(game.terrain.len(), 1);
+        assert_eq!(game.terrain[0].spell, Spell::Freeze);
+        assert_eq!(game.last.as_ref().unwrap()["affected"][1]["blocked"], true);
+    }
+
+    #[test]
+    fn wet_combos_work_on_the_casters_next_turn() {
+        for followup in [Spell::Lightning, Spell::Freeze] {
+            let mut game = Game::default();
+            game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+            let (first, second) = (game.wizards[0].key.clone(), game.wizards[1].key.clone());
+            game.map = Map::new(MAP_SIZE, MAP_SIZE);
+            (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+            (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+            let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+            hold_card(&mut game, Card::Spell(Spell::Water));
+            game.attack(&first, &second, Spell::Water, &mut hit).unwrap();
+            assert_eq!(game.state()["wizards"][1]["wet"], true);
+            game.end_by_player(&first).unwrap();
+            game.end_by_player(&second).unwrap();
+            assert_eq!(game.targets()[0]["wet"], true);
+
+            hold_card(&mut game, Card::Spell(followup));
+            let conductive = Game::conductive(game.map.tile_at(5, 4));
+            assert!(!conductive);
+            let chance = followup.hit_chance(game.wizards[0].accuracy_bonus, 0);
+            let (_, _, base, _) = followup.roll(&mut hit.clone(), chance);
+            game.attack(&first, &second, followup, &mut hit).unwrap();
+            let cast = game.last.as_ref().unwrap();
+            assert_eq!(cast["wet_combo"], true);
+            assert_eq!(game.wizards[1].wet_turns, 0);
+            let lightning = followup == Spell::Lightning;
+            assert_eq!(cast["damage"], base + if lightning { 3 } else { 0 });
+            game.end_by_player(&first).unwrap();
+            assert_eq!(game.move_points, MOVE_POINTS - if lightning { 0 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn shielded_followup_does_not_consume_wet_before_it_expires() {
+        let mut game = Game::default();
+        game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+        let (first, second) = (game.wizards[0].key.clone(), game.wizards[1].key.clone());
+        game.map = Map::new(MAP_SIZE, MAP_SIZE);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+        hold_card(&mut game, Card::Spell(Spell::Water));
+        game.attack(&first, &second, Spell::Water, &mut hit).unwrap();
+        game.end_by_player(&first).unwrap();
+        hold_card(&mut game, Card::Shield);
+        game.shield(&second).unwrap();
+        game.end_by_player(&second).unwrap();
+        hold_card(&mut game, Card::Spell(Spell::Lightning));
+        game.attack(&first, &second, Spell::Lightning, &mut hit).unwrap();
+        assert_eq!(game.last.as_ref().unwrap()["wet_combo"], false);
+        assert_eq!(game.wizards[1].wet_turns, 1);
+        game.end_by_player(&first).unwrap();
+        assert_eq!(game.wizards[1].wet_turns, 0);
+    }
+
+    #[test]
+    fn water_douses_fire_and_lightning_conducts_on_ice() {
+        let mut game = Game::default();
+        game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+        let (first, second) = (game.wizards[0].key.clone(), game.wizards[1].key.clone());
+        game.map = Map::arena(0);
+        (game.wizards[0].x, game.wizards[0].y) = (4, 4);
+        (game.wizards[1].x, game.wizards[1].y) = (5, 4);
+        game.wizards[1].burning = true;
+        game.terrain.push(TerrainEffect {
+            cast_id: 0, owner: 1, x: 5, y: 4, spell: Spell::Fireball, fused: false, expires: 50,
+        });
+        hold_card(&mut game, Card::Spell(Spell::Water));
+        let mut hit = rand::rngs::mock::StepRng::new(0x8000_0000_8000_0000, 0);
+        game.attack(&first, &second, Spell::Water, &mut hit).unwrap();
+        assert!(!game.wizards[1].burning);
+        assert!(game.terrain.is_empty());
+        assert_eq!(game.last.as_ref().unwrap()["extinguished"], true);
+
+        game.end_by_player(&first).unwrap();
+        game.map.grid[4][4] = Tile::Ice;
+        hold_card(&mut game, Card::Spell(Spell::Lightning));
+        let chance = Spell::Lightning.hit_chance(0, game.height_bonus(&game.wizards[1], &game.wizards[0]));
+        let (_, _, damage, _) = Spell::Lightning.roll(&mut hit.clone(), chance);
+        assert!(damage > 0);
+        game.attack(&second, &first, Spell::Lightning, &mut hit).unwrap();
+        assert_eq!(game.wizards[0].hp, MAX_HP - damage - 3);
+        assert_eq!(game.last.as_ref().unwrap()["conducts"], true);
     }
 
     #[test]
@@ -1465,7 +1684,7 @@ mod tests {
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert_eq!(g.state()["last"]["blocked"], true);
         assert!(!g.wizards[0].shielded);
-        assert!(!g.wizards[0].chilled);
+        assert_eq!(g.wizards[0].chill_penalty, 0);
         assert_eq!(g.wizards[0].hp, MAX_HP);
         g.end_by_player(&second).unwrap();
         assert_eq!(g.move_points, MOVE_POINTS);
@@ -1473,7 +1692,7 @@ mod tests {
         hold_card(&mut g, Card::Spell(Spell::Freeze));
         g.attack(&second, &first, Spell::Freeze, &mut hit).unwrap();
         assert!(g.wizards[0].hp < MAX_HP);
-        assert!(g.wizards[0].chilled);
+        assert_eq!(g.wizards[0].chill_penalty, 1);
     }
 
     #[test]
@@ -1532,7 +1751,7 @@ mod tests {
         assert_eq!(game.reachable().get(&(4, 4)), Some(&3));
         game.step(&b, 4, 4).unwrap();
         assert_eq!(game.wizards[1].hp, MAX_HP);
-        assert!(!game.wizards[1].chilled);
+        assert_eq!(game.wizards[1].chill_penalty, 0);
         assert_eq!(game.move_points, 0);
         assert_eq!(game.state()["last"]["cost"], 3);
         game.end_by_player(&b).unwrap();
@@ -1563,7 +1782,7 @@ mod tests {
         game.cast_terrain(&a, 4, 2, Spell::Freeze).unwrap();
         assert!(game.map.walkable(4, 2));
         assert_eq!(game.wizards[1].hp, MAX_HP - FROST_DAMAGE);
-        assert!(!game.wizards[1].chilled);
+        assert_eq!(game.wizards[1].chill_penalty, 0);
         assert!(game.shield(&a).is_err());
         game.end_by_player(&a).unwrap();
         game.step(&b, 4, 2).unwrap();
@@ -1647,9 +1866,9 @@ mod tests {
             game.move_targets(&game.reachable()).into_iter()
                 .find(|tile| tile[0] == 5 && tile[1] == 4).unwrap()
         };
-        assert_eq!(projected(&game)[2], json!([[1, [9, 7, null, 6]]]));
+        assert_eq!(projected(&game)[2], json!([[1, [9, 7, null, 6, 5, 8]]]));
         game.map.grid[4][6] = Tile::Tree;
-        assert_eq!(projected(&game)[2], json!([[1, [null, 7, null, 6]]]));
+        assert_eq!(projected(&game)[2], json!([[1, [null, 7, null, 6, 5, 8]]]));
     }
 
 
@@ -2030,17 +2249,17 @@ mod tests {
         for _ in 0..20 {
             hold_card(&mut g, Card::Spell(Spell::Freeze));
             g.attack(&first, &second, Spell::Freeze, rng).unwrap();
-            if g.wizards[1].chilled {
+            if g.wizards[1].chill_penalty > 0 {
                 break;
             }
             g.end_by_player(&first).unwrap();
             assert_eq!(g.move_points, MOVE_POINTS);
             g.end_by_player(&second).unwrap();
         }
-        assert!(g.wizards[1].chilled);
+        assert_eq!(g.wizards[1].chill_penalty, 1);
         g.end_by_player(&first).unwrap();
         assert_eq!(g.move_points, MOVE_POINTS - 1);
-        assert!(!g.wizards[1].chilled);
+        assert_eq!(g.wizards[1].chill_penalty, 0);
         g.end_by_player(&second).unwrap();
         g.end_by_player(&first).unwrap();
         assert_eq!(g.move_points, MOVE_POINTS);

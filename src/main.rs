@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 74;
+const VERSION: u64 = 78;
 const BUNDLE: &str = include_str!("index.html");
 
 fn manifest() -> AppManifest {
@@ -202,7 +202,7 @@ async fn act(
         Some("move") => table.game.step(from, msg["x"].as_i64().unwrap_or(-1) as i32, msg["y"].as_i64().unwrap_or(-1) as i32),
         Some("attack") => match msg["spell"].as_str().and_then(game::Spell::parse) {
             Some(spell) => table.game.attack(from, msg["target"].as_str().unwrap_or(""), spell, &mut rng),
-            None => Err("choose Fireball, Freeze, Arcane Blade, or Poison".into()),
+            None => Err("choose an attack spell".into()),
         },
         Some("terrain") => match (
             msg["x"].as_i64().and_then(|n| i32::try_from(n).ok()),
