@@ -445,7 +445,7 @@ impl Card {
 struct SpellDeck {
     draw: Vec<Card>,
     hand: Vec<Card>,
-    discard: Vec<Card>,
+    discard: Vec<(Card, bool)>,
     fused: Option<Card>,
     rng: StdRng,
 }
@@ -464,7 +464,7 @@ impl SpellDeck {
     fn draw_hand(&mut self) {
         for _ in 0..HAND_SIZE {
             if self.draw.is_empty() {
-                self.draw.append(&mut self.discard);
+                self.draw.extend(self.discard.drain(..).map(|(card, _)| card));
                 self.draw.shuffle(&mut self.rng);
             }
             if let Some(card) = self.draw.pop() {
@@ -476,7 +476,7 @@ impl SpellDeck {
     fn play(&mut self, card: Card) -> Result<(), String> {
         let index = self.hand.iter().position(|&held| held == card)
             .ok_or("that spell card isn't in your hand")?;
-        self.discard.push(self.hand.remove(index));
+        self.discard.push((self.hand.remove(index), true));
         Ok(())
     }
 
@@ -503,7 +503,7 @@ impl SpellDeck {
     }
 
     fn discard_hand(&mut self) {
-        self.discard.append(&mut self.hand);
+        self.discard.extend(self.hand.drain(..).map(|card| (card, false)));
         self.fused = None;
     }
 
@@ -1252,6 +1252,10 @@ impl Game {
     pub fn state_for(&self, viewer: &str) -> Value {
         let mut state = self.state();
         if let Some(wizard) = self.wizards.iter().find(|w| w.key == viewer) {
+            let mut draw_cards: Vec<_> = wizard.deck.draw.iter().map(|card| card.name()).collect();
+            draw_cards.sort_unstable();
+            let (played, unused): (Vec<_>, Vec<_>) = wizard.deck.discard.iter()
+                .partition(|(_, played)| *played);
             state["cards"] = json!({
                 "hand": if self.current() == Some(viewer) {
                     wizard.deck.hand.iter().map(|card| card.name()).collect::<Vec<_>>()
@@ -1259,6 +1263,9 @@ impl Game {
                 "fused": if self.current() == Some(viewer) { wizard.deck.fused.map(Card::name) } else { None },
                 "draw": wizard.deck.draw.len(),
                 "discard": wizard.deck.discard.len(),
+                "draw_cards": draw_cards,
+                "played": played.into_iter().map(|(card, _)| card.name()).collect::<Vec<_>>(),
+                "unused": unused.into_iter().map(|(card, _)| card.name()).collect::<Vec<_>>(),
             });
         }
         state
@@ -1333,6 +1340,27 @@ mod tests {
     }
 
     #[test]
+    fn players_can_inspect_their_piles_without_revealing_draw_order() {
+        let mut game = Game::default();
+        game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
+        let first = game.wizards[0].key.clone();
+        game.wizards[0].deck.draw = vec![Card::Shield, Card::Spell(Spell::Fireball)];
+        game.wizards[0].deck.hand = vec![Card::Shield, Card::Spell(Spell::Freeze)];
+        game.shield(&first).unwrap();
+        let cards = &game.state_for(&first)["cards"];
+        assert_eq!(cards["draw_cards"], json!(["fireball", "shield"]));
+        assert_eq!(cards["played"], json!(["shield"]));
+        assert_eq!(cards["unused"], json!([]));
+
+        game.end_by_player(&first).unwrap();
+        let cards = &game.state_for(&first)["cards"];
+        assert_eq!(cards["played"], json!(["shield"]));
+        assert_eq!(cards["unused"], json!(["freeze"]));
+        assert_eq!(cards["discard"], 2);
+        assert!(game.state().get("cards").is_none());
+    }
+
+    #[test]
     fn hands_are_private_and_rotate_through_the_discard_pile() {
         let mut game = Game::default();
         game.start(&keys(2), &mut StdRng::seed_from_u64(7)).unwrap();
@@ -1388,7 +1416,7 @@ mod tests {
         assert_eq!(cast["damage"], spell_damage(damage, true));
         assert_eq!(cast["fused"], true);
         assert_eq!(game.wizards[0].deck.hand, vec![freeze]);
-        assert_eq!(game.wizards[0].deck.discard, vec![fire, fire]);
+        assert_eq!(game.wizards[0].deck.discard, vec![(fire, true); 2]);
         game.end_by_player(&first).unwrap();
         assert!(game.wizards[0].deck.fused.is_none());
     }
@@ -1567,7 +1595,7 @@ mod tests {
         assert_eq!(game.wizards[0].deck.hand.len(), 3);
         assert!(!game.attack_used);
         game.attack(&first, &second, Spell::Fireball, &mut rng).unwrap();
-        assert_eq!(game.wizards[0].deck.discard, vec![fire]);
+        assert_eq!(game.wizards[0].deck.discard, vec![(fire, true)]);
         assert_eq!(game.wizards[0].deck.hand.len(), 2);
         assert!(game.shield(&first).is_err());
     }
@@ -1709,7 +1737,7 @@ mod tests {
             deck.fuse(card).unwrap();
             assert_eq!(deck.play_card(card), Ok(true));
             assert!(deck.hand.is_empty());
-            assert_eq!(deck.discard, vec![card; 2]);
+            assert_eq!(deck.discard, vec![(card, true); 2]);
             assert_eq!(deck.fused, None);
         }
     }
@@ -1727,7 +1755,7 @@ mod tests {
         game.fuse_cards(&players[0], Card::Shield).unwrap();
         game.shield(&players[0]).unwrap();
         assert!(game.wizards[0].reinforced_shield);
-        assert_eq!(game.wizards[0].deck.discard, vec![Card::Shield; 2]);
+        assert_eq!(game.wizards[0].deck.discard, vec![(Card::Shield, true); 2]);
         game.end_by_player(&players[0]).unwrap();
 
         hold_card(&mut game, Card::Spell(Spell::ArcaneBlade));

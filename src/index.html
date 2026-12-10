@@ -41,7 +41,20 @@
   .spell-column.fused-card { border-color: #e5bd77; box-shadow: inset 0 0 0 1px #c4905055; background: #3c2d2b; }
   .fusion-button { border-color: #ad8252; color: #ffdf9d; background: linear-gradient(#43313c,#282434); }
   .card-back { min-height: 86px; display: grid; place-items: center; color: #aa987b; background: repeating-linear-gradient(135deg,#211d2a 0 6px,#25202d 6px 12px); border-color: #42374b; }
-  .hand-summary { color: #c3b293; font-size: 11px; text-align: center; }
+  .hand-footer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+  .hand-footer .turn-stats { grid-column: 2; grid-row: 1; }
+  .pile-button { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 4px 8px; font-size: 11px; }
+  .pile-button::before { content: ''; width: 9px; height: 12px; transform: rotate(-9deg); border: 1px solid currentColor; border-radius: 2px; box-shadow: 3px 1px #16151b, 4px 1px currentColor; margin-right: 3px; }
+  #draw-pile { grid-column: 1; grid-row: 1; color: #bcd3f1; }
+  #discard-pile { grid-column: 3; grid-row: 1; color: #f0c49b; }
+  #pile-dialog { width: min(430px, calc(100% - 36px)); max-height: 78vh; box-sizing: border-box; padding: 16px; color: #f1e7d3; background: #1c2028; border: 1px solid #8b7357; border-radius: 8px; box-shadow: 0 8px 35px #000a; }
+  #pile-dialog::backdrop { background: #090b12be; }
+  .pile-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .pile-heading h2 { margin: 0; font-size: 16px; }
+  #pile-body p { margin: 12px 0 4px; color: #c3b293; }
+  #pile-body h3 { font-size: 12px; margin: 12px 0 5px; color: #e1c79f; }
+  .pile-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 5px; list-style: none; padding: 0; margin: 0; }
+  .pile-cards .spell-slot { border: 1px solid #514437; border-radius: 5px; }
   .spell-slot { display: grid; grid-template-columns: 32px minmax(0,1fr); gap: 1px 6px; align-items: center; text-align: left; min-height: 46px; padding: 5px; border-color: #514437; background: linear-gradient(#332e33,#23262c); }
   .spell-slot[aria-pressed="true"] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
   .spell-slot canvas { grid-row: 1 / 3; width: 32px; height: 32px; border: 1px solid #ffffff24; border-radius: 4px; background: #171923; image-rendering: pixelated; }
@@ -91,6 +104,10 @@
   <div id="controls"></div>
   <div id="hint"></div>
   <ol id="log"></ol>
+  <dialog id="pile-dialog" aria-labelledby="pile-title">
+    <form method="dialog" class="pile-heading"><h2 id="pile-title"></h2><button type="submit" autofocus>Close</button></form>
+    <div id="pile-body"></div>
+  </dialog>
 <script>
   // Embedded so Discordia can deliver the activity as a single offline HTML file.
   function loadSprite(src) {
@@ -1694,6 +1711,11 @@
     if (active !== null) button.setAttribute('aria-pressed', active);
     button.disabled = disabled;
     button.onclick = activate;
+    appendSpellFace(button, icon, family, name, detail);
+    return button;
+  }
+
+  function appendSpellFace(face, icon, family, name, detail) {
     const art = document.createElement('canvas');
     art.width = art.height = 10;
     art.setAttribute('aria-hidden', 'true');
@@ -1707,8 +1729,51 @@
     title.textContent = name;
     const stats = document.createElement('small');
     stats.textContent = detail;
-    button.append(art, title, stats);
-    return button;
+    face.append(art, title, stats);
+  }
+
+  const pileDialog = $('pile-dialog');
+  let inspectedPile;
+  pileDialog.addEventListener('close', () => {
+    $(inspectedPile + '-pile')?.focus();
+    inspectedPile = null;
+  });
+
+  function renderPile() {
+    if (!state.cards) {
+      if (pileDialog.open) pileDialog.close();
+      return;
+    }
+    const draw = inspectedPile === 'draw';
+    const { draw_cards: drawCards = [], played = [], unused = [] } = state.cards;
+    $('pile-title').textContent = draw ? 'Draw pile · ' + state.cards.draw : 'Discard pile · ' + state.cards.discard;
+    const body = $('pile-body');
+    body.replaceChildren();
+    const sections = draw ? [['', drawCards]] : [['Played', played], ['Unused at end of turn', unused]];
+    for (const [label, cards] of sections) {
+      if (!cards.length) continue;
+      if (label) {
+        const heading = document.createElement('h3');
+        heading.textContent = label;
+        body.append(heading);
+      }
+      const counts = new Map();
+      for (const card of cards) counts.set(card, (counts.get(card) || 0) + 1);
+      const list = document.createElement('ul');
+      list.className = 'pile-cards';
+      for (const [card, count] of [...counts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const item = document.createElement('li');
+        item.className = 'spell-slot';
+        appendSpellFace(item, card, card, spells[card]?.name || 'Shield', '×' + count);
+        list.append(item);
+      }
+      body.append(list);
+    }
+    if (!body.children.length) {
+      const empty = document.createElement('p');
+      empty.textContent = draw ? 'The discard pile is shuffled in when you need to draw.' : 'No cards in the discard pile.';
+      body.append(empty);
+    }
   }
 
   function render() {
@@ -1846,10 +1911,30 @@
       const stats = document.createElement('div');
       stats.className = 'turn-stats';
       stats.textContent = myTurn ? 'Moves: ' + state.move_points + '  ·  Spell: ' + (state.attack_used ? 'used' : 'ready') + '  ·  Accuracy: +' + bonus + '%' : 'Waiting for ' + nameOf(state.turn) + '…';
-      const piles = document.createElement('div');
-      piles.className = 'hand-summary';
-      if (state.cards) piles.textContent = 'Draw pile ' + state.cards.draw + '  ·  Discard ' + state.cards.discard;
-      controls.append(hotbar, stats, piles);
+      const footer = document.createElement('div');
+      footer.className = 'hand-footer';
+      footer.append(stats);
+      if (state.cards) {
+        for (const [pile, label] of [['draw', 'Draw pile'], ['discard', 'Discard']]) {
+          const button = document.createElement('button');
+          button.id = pile + '-pile';
+          button.type = 'button';
+          button.className = 'pile-button';
+          button.setAttribute('aria-haspopup', 'dialog');
+          button.textContent = label + ' · ' + state.cards[pile];
+          button.onclick = () => {
+            inspectedPile = pile;
+            renderPile();
+            pileDialog.showModal();
+          };
+          footer.append(button);
+        }
+      }
+      controls.append(hotbar, footer);
+    }
+    if (pileDialog.open) {
+      if (playing) renderPile();
+      else pileDialog.close();
     }
 
     updateHint();
