@@ -1,6 +1,10 @@
 # Wizards 2 for Discordia
 
-A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 battlefield from one of four templates, with randomized obstacles and three elevation levels. Wizards face the direction they move, and each turn lasts 30 seconds. Cast Fireball, Freeze, or a shield that blocks the next spell that hits.
+A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 battlefield from one of four templates, with randomized obstacles and three elevation levels. Wizards face the direction they move, and each turn lasts 30 seconds. Choose Free for All with 2–4 players or 2 vs 2 with four players. Team mode pairs the first two seats against the last two and ends when one team remains. Each wizard draws three cards per turn and can play one spell. Inspect the draw and discard piles to plan your next turn, or fuse two matching cards in hand.
+
+- Fireball, Freeze, Poison Bolt, Water Surge, and Lightning Bolt can also target the ground. Fire and acid explode when their areas overlap. Fire and frost neutralize each other where they overlap. Freeze turns overlapping acid into hostile frost. Water creates puddles that apply Wet, and fire turns overlapping puddles into temporary steam that blocks Fireball through those tiles.
+- Water Surge applies Wet and extinguishes fire on the target's tile. Lightning Bolt and Freeze consume Wet for extra damage or a larger movement penalty.
+- Two Arcane Blade cards become Arcane Spear. A normal Shield blocks one hit, while two Shield cards form a Reinforced Shield that blocks spell impacts until your next turn.
 
 ## Run the bot
 

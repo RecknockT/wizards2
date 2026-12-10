@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 80;
+const VERSION: u64 = 86;
 const BUNDLE: &str = include_str!("index.html");
 
 fn manifest() -> AppManifest {
@@ -179,6 +179,10 @@ fn sync(
     changed
 }
 
+fn coordinate(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_i64()?).ok()
+}
+
 async fn act(
     bot: &mut Bot,
     tables: &mut HashMap<Id, Table>,
@@ -196,17 +200,24 @@ async fn act(
     let mut rng = rand::thread_rng();
     let outcome = match msg["t"].as_str() {
         Some("start") if table.players.iter().any(|p| p == from) => {
-            table.game.start(&table.players, &mut rng)
+            match msg["mode"].as_str() {
+                Some("teams") => table.game.start_mode(&table.players, true, &mut rng),
+                Some("free_for_all") | None => table.game.start(&table.players, &mut rng),
+                _ => Err("choose a game mode".into()),
+            }
         }
         Some("start") => Err("only a player starts the game".into()),
-        Some("move") => table.game.step(from, msg["x"].as_i64().unwrap_or(-1) as i32, msg["y"].as_i64().unwrap_or(-1) as i32),
+        Some("move") => match (coordinate(&msg["x"]), coordinate(&msg["y"])) {
+            (Some(x), Some(y)) => table.game.step(from, x, y),
+            _ => Err("choose a reachable tile".into()),
+        },
         Some("attack") => match msg["spell"].as_str().and_then(game::Spell::parse) {
             Some(spell) => table.game.attack(from, msg["target"].as_str().unwrap_or(""), spell, &mut rng),
             None => Err("choose an attack spell".into()),
         },
         Some("terrain") => match (
-            msg["x"].as_i64().and_then(|n| i32::try_from(n).ok()),
-            msg["y"].as_i64().and_then(|n| i32::try_from(n).ok()),
+            coordinate(&msg["x"]),
+            coordinate(&msg["y"]),
             msg["spell"].as_str().and_then(game::Spell::parse),
         ) {
             (Some(x), Some(y), Some(spell)) => table.game.cast_terrain(from, x, y, spell),
