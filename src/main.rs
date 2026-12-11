@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 /// is newer than the one it holds.
 const VERSION: u64 = 86;
 const BUNDLE: &str = include_str!("index.html");
+const MAX_ACTION_BYTES: usize = 1024;
+const ACTIONS_PER_SECOND: u8 = 10;
 
 fn manifest() -> AppManifest {
     AppManifest {
@@ -72,6 +74,47 @@ struct Table {
     game: Game,
     players: Vec<String>,
     audience: Vec<String>,
+    requests: HashMap<String, RequestWindow>,
+}
+
+#[derive(Default)]
+struct RequestWindow {
+    start: Option<Instant>,
+    count: u8,
+}
+
+impl RequestWindow {
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.start.is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1)) {
+            self.start = Some(now);
+            self.count = 0;
+        }
+        if self.count >= ACTIONS_PER_SECOND {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+impl Table {
+    fn receive_action(&mut self, from: &str, data: &str, now: Instant) -> Option<Value> {
+        if !self.audience.iter().any(|viewer| viewer == from) {
+            return None;
+        }
+        if !self.requests.entry(from.to_owned()).or_default().allow(now)
+            || data.len() > MAX_ACTION_BYTES
+        {
+            return None;
+        }
+        let message: Value = serde_json::from_str(data).ok()?;
+        match message["t"].as_str()? {
+            "hello" => Some(message),
+            "start" | "move" | "attack" | "terrain" | "fuse" | "shield" | "end"
+                if self.players.iter().any(|player| player == from) => Some(message),
+            _ => None,
+        }
+    }
 }
 
 #[tokio::main]
@@ -160,6 +203,7 @@ fn sync(
             game: Game::default(),
             players: Vec::new(),
             audience: Vec::new(),
+            requests: HashMap::new(),
         });
         let gone: Vec<String> = table
             .game
@@ -174,6 +218,7 @@ fn sync(
 
         table.players = players;
         table.audience = instance.participants.iter().map(|p| p.pubkey.clone()).collect();
+        table.requests.retain(|viewer, _| table.audience.contains(viewer));
         changed.push(instance.id);
     }
     changed
@@ -193,20 +238,20 @@ async fn act(
     let Some(table) = tables.get_mut(&instance_id) else {
         return Ok(());
     };
-    if table.game.expire_turn(Instant::now()) {
+    let now = Instant::now();
+    let Some(msg) = table.receive_action(from, data, now) else { return Ok(()); };
+    if table.game.expire_turn(now) {
         return broadcast(bot, tables, instance_id).await;
     }
-    let msg: Value = serde_json::from_str(data).unwrap_or(Value::Null);
     let mut rng = rand::thread_rng();
     let outcome = match msg["t"].as_str() {
-        Some("start") if table.players.iter().any(|p| p == from) => {
+        Some("start") => {
             match msg["mode"].as_str() {
                 Some("teams") => table.game.start_mode(&table.players, true, &mut rng),
                 Some("free_for_all") | None => table.game.start(&table.players, &mut rng),
                 _ => Err("choose a game mode".into()),
             }
         }
-        Some("start") => Err("only a player starts the game".into()),
         Some("move") => match (coordinate(&msg["x"]), coordinate(&msg["y"])) {
             (Some(x), Some(y)) => table.game.step(from, x, y),
             _ => Err("choose a reachable tile".into()),
@@ -262,9 +307,47 @@ async fn send_table(
     instance_id: Id,
     table: &Table,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = table.game.state();
     for viewer in &table.audience {
-        let state = table.game.state_for(viewer).to_string();
-        bot.activity_send(instance_id, Some(viewer), &state).await?;
+        if let Some(cards) = table.game.cards_for(viewer) {
+            state["cards"] = cards;
+        }
+        bot.activity_send(instance_id, Some(viewer), &state.to_string()).await?;
+        state.as_object_mut().expect("game state is an object").remove("cards");
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn action_intake_checks_membership_size_json_and_rate() {
+        let now = Instant::now();
+        let mut table = Table {
+            channel_id: Default::default(),
+            game: Game::default(),
+            players: vec!["player".into()],
+            audience: vec!["player".into(), "viewer".into()],
+            requests: HashMap::new(),
+        };
+        assert!(table.receive_action("outsider", r#"{"t":"hello"}"#, now).is_none());
+        assert!(!table.requests.contains_key("outsider"));
+        assert!(table.receive_action("viewer", r#"{"t":"end"}"#, now).is_none());
+        assert!(table.receive_action("viewer", r#"{"t":"hello"}"#, now).is_some());
+        assert!(table.receive_action("player", &" ".repeat(MAX_ACTION_BYTES + 1), now).is_none());
+        assert!(table.receive_action("player", "{", now).is_none());
+        assert!(table.receive_action("player", "[]", now).is_none());
+        assert!(table.receive_action("player", r#"{"t":"unknown"}"#, now).is_none());
+        for _ in 4..ACTIONS_PER_SECOND {
+            assert!(table.receive_action("player", r#"{"t":"end"}"#, now).is_some());
+        }
+        for _ in 0..1000 {
+            assert!(table.receive_action("player", r#"{"t":"end"}"#, now).is_none());
+        }
+        assert!(table.receive_action("viewer", r#"{"t":"hello"}"#, now).is_some());
+        assert!(table.receive_action("player", r#"{"t":"end"}"#, now + Duration::from_secs(1)).is_some());
+    }
 }

@@ -1322,12 +1322,19 @@ impl Game {
 
     pub fn state_for(&self, viewer: &str) -> Value {
         let mut state = self.state();
-        if let Some(wizard) = self.wizards.iter().find(|w| w.key == viewer) {
+        if let Some(cards) = self.cards_for(viewer) {
+            state["cards"] = cards;
+        }
+        state
+    }
+
+    pub fn cards_for(&self, viewer: &str) -> Option<Value> {
+        self.wizards.iter().find(|w| w.key == viewer).map(|wizard| {
             let mut draw_cards: Vec<_> = wizard.deck.draw.iter().map(|card| card.name()).collect();
             draw_cards.sort_unstable();
             let (played, unused): (Vec<_>, Vec<_>) = wizard.deck.discard.iter()
                 .partition(|(_, played)| *played);
-            state["cards"] = json!({
+            json!({
                 "hand": if self.current() == Some(viewer) {
                     wizard.deck.hand.iter().map(|card| card.name()).collect::<Vec<_>>()
                 } else { Vec::new() },
@@ -1337,9 +1344,8 @@ impl Game {
                 "draw_cards": draw_cards,
                 "played": played.into_iter().map(|(card, _)| card.name()).collect::<Vec<_>>(),
                 "unused": unused.into_iter().map(|(card, _)| card.name()).collect::<Vec<_>>(),
-            });
-        }
-        state
+            })
+        })
     }
 
     pub fn state(&self) -> Value {
