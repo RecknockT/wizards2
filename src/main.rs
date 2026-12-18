@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gromi_bot::protocol::{
     ActivityCapability, ActivityInstance, ActivityManifest, ActivityRole, AppManifest, Id,
-    ServerMessage,
+    ServerMessage, MAX_ACTIVITY_DATA,
 };
 use gromi_bot::{Bot, BotIdentity};
 use game::Game;
@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 87;
+const VERSION: u64 = 88;
 const BUNDLE: &str = include_str!("index.html");
 const MAX_ACTION_BYTES: usize = 1024;
 const ACTIONS_PER_SECOND: u8 = 10;
@@ -275,9 +275,7 @@ async fn act(
         Some("shield") => table.game.shield(from),
         Some("end") => table.game.end_by_player(from),
         Some("hello") => {
-            let state = table.game.state_for(from).to_string();
-            bot.activity_send(instance_id, Some(from), &state).await?;
-            return Ok(());
+            return send_state(bot, instance_id, from, &table.game.state_for(from)).await;
         }
         _ => return Ok(()),
     };
@@ -307,21 +305,66 @@ async fn send_table(
     instance_id: Id,
     table: &Table,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut state = table.game.state();
+    let public = table.game.state();
     for viewer in &table.audience {
-        if let Some(cards) = table.game.cards_for(viewer) {
-            state["cards"] = cards;
-        }
-        bot.activity_send(instance_id, Some(viewer), &state.to_string()).await?;
-        state.as_object_mut().expect("game state is an object").remove("cards");
+        let state = table.game.personalize(public.clone(), viewer);
+        send_state(bot, instance_id, viewer, &state).await?;
     }
     Ok(())
 }
 
+// Each part is itself a JSON message. Serialized JSON has no raw control
+// characters, so embedding it as a string can at most double its byte length.
+fn state_messages(state: &Value) -> Vec<String> {
+    let serialized = state.to_string();
+    if serialized.len() <= MAX_ACTIVITY_DATA {
+        return vec![serialized];
+    }
+    let mut rest = serialized.as_str();
+    let mut messages = Vec::new();
+    while !rest.is_empty() {
+        let n = rest.floor_char_boundary((MAX_ACTIVITY_DATA - 128) / 2);
+        let (part, tail) = rest.split_at(n);
+        messages.push(json!({
+            "t": "state_part", "seq": state["seq"], "index": messages.len(),
+            "data": part, "done": tail.is_empty(),
+        }).to_string());
+        rest = tail;
+    }
+    messages
+}
+
+async fn send_state(
+    bot: &mut Bot, instance_id: Id, viewer: &str, state: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for message in state_messages(state) {
+        bot.activity_send(instance_id, Some(viewer), &message).await?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_fit_the_host_limit_and_round_trip_without_splitting_unicode() {
+        let lobby = Game::default().state_for("viewer");
+        assert_eq!(state_messages(&lobby), [lobby.to_string()]);
+        let state = json!({"seq": u64::MAX, "t": "state", "log": ["🧙\"\\".repeat(9000)]});
+        let messages = state_messages(&state);
+        assert!(messages.len() > 1);
+        let mut joined = String::new();
+        for (index, raw) in messages.iter().enumerate() {
+            assert!(raw.len() <= MAX_ACTIVITY_DATA);
+            let part: Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(part["index"], index);
+            assert_eq!(part["seq"], state["seq"]);
+            assert_eq!(part["done"], index + 1 == messages.len());
+            joined.push_str(part["data"].as_str().unwrap());
+        }
+        assert_eq!(joined, state.to_string());
+    }
 
     #[test]
     fn activity_meets_gromi_manifest_and_bundle_requirements() {

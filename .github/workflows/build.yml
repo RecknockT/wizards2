@@ -28,6 +28,8 @@ jobs:
         run: rustup update stable
       - name: Verify sprite bundle
         run: node scripts/embed-sprites.cjs --check
+      - name: Check activity synchronization and input
+        run: node scripts/test-activity.cjs
       - name: Test
         run: cargo +stable test --locked
       - name: Build release

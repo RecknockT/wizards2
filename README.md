@@ -4,7 +4,9 @@ A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 b
 
 - Fireball, Freeze, Poison Bolt, Water Surge, and Lightning Bolt can also target the ground. Fire and acid explode when their areas overlap. Fire and frost neutralize each other where they overlap. Freeze turns overlapping acid into hostile frost. Water creates puddles that apply Wet, and fire turns overlapping puddles into temporary steam that blocks Fireball through those tiles.
 - Water Surge applies Wet and extinguishes fire on the target's tile. Lightning Bolt and Freeze consume Wet for extra damage or a larger movement penalty.
-- Two Arcane Blade cards become Arcane Spear. A normal Shield blocks one hit, while two Shield cards form a Reinforced Shield that blocks spell impacts until your next turn.
+- Two Arcane Blade cards become Arcane Spear. Its three extra damage points apply only on a hit. A normal Shield stops one direct or ground spell impact. A Reinforced Shield blocks all impacts until your next turn. Shields leave terrain in place and do not protect against walking through hazards or existing status damage.
+- Every successful cast action, including a missed attack, a ground spell or a shield, adds one percentage point to future accuracy. Each uphill level above the target adds five points. A roll one below the displayed target can still hit on an additional accuracy check. Natural 1 always misses and natural 20 always hits.
+- Ignite Ground deals 2 damage on cast and 3 on entry, plus 3 burn damage at the start of the victim's next turn. A toxic explosion deals 6 damage before the burn. A fused puddle lasts two rounds instead of one. Teammates are safe from allied ground impacts and can cross allied puddles without becoming Wet. Lightning can still conduct through a puddle.
 
 ## Run the bot
 
@@ -34,6 +36,6 @@ The bot registers the app manifest and provides the HTML bundle when the server 
 
 ## Development
 
-Run `cargo test --locked` to verify the game rules. If you change the HTML, increment `VERSION` in `src/main.rs` before deploying so Gromi picks up the new version.
+Run `cargo test --locked` to verify the game rules and message size limits. Run `node scripts/test-activity.cjs` to check the activity bridge, state recovery, targeting and ground duels, and `node scripts/embed-sprites.cjs --check` to verify embedded images. If you change the HTML, increment `VERSION` in `src/main.rs` before deploying so Gromi picks up the new version.
 
 Wizards 2 is based on the Wizards example from [Gromi](https://github.com/ssotomayor/gromi). The project uses the SDK from a pinned revision of that repository.

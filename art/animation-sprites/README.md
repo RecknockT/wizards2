@@ -13,4 +13,6 @@ These PNG sheets contain the frames used by the board and duel. Keep the transpa
 | arena-decor | 64 × 64 | Eight columns per row. Torch, wake, leaf, spark. |
 | arena-backgrounds | 384 × 240 | Base landscape followed by 16 particle overlays per arena. Ruins, snow, river, desert. |
 
+The walking animation uses eight foot placements with pixel boot templates behind the idle robe. Keep the original walk cells in place to preserve the action offsets. Water and lightning use separate sequences of unlit staff poses with their own charge effects. Duel backgrounds use the upper landscape and weather rows from the board atlas.
+
 Run `node scripts/embed-sprites.cjs` after editing a PNG. This embeds the images in the offline HTML and checks Gromi's 2 MiB limit. Increment the manifest version in `src/main.rs` when shipping an updated bundle.

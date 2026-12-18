@@ -172,7 +172,7 @@
   };
   const walking = new Map();
   const directions = new Map();
-  const STEP_MS = 200;
+  const STEP_MS = 230;
   let animationRate = .80;
   let animationAnchor = 0;
   let realTimeAnchor = 0;
@@ -369,7 +369,36 @@
   const players = () => (info ? info.participants.filter(p => p.role === 'player').map(p => p.pubkey) : []);
   // Older clients only expose the pre-rename activity bridge.
   const activity = window.gromi ?? window.discordia;
-  const send = (data) => activity.call('instance.send', { data, to: info.app });
+  let syncTimer, partialState;
+  function scheduleSync() {
+    clearTimeout(syncTimer);
+    if (myRole() !== 'player') return;
+    syncTimer = setTimeout(() => {
+      if (myRole() !== 'player') return;
+      $('hint').textContent = 'Refreshing the arena…';
+      // Never replay an action. Ask the bot for the authoritative state.
+      send({ t: 'hello' }).catch(() => {});
+    }, 3500);
+  }
+  function send(data) {
+    scheduleSync();
+    return activity.call('instance.send', { data, to: info.app });
+  }
+
+  function receivePart(part) {
+    if (state && part.seq < state.seq) return;
+    if (part.index === 0) partialState = { seq: part.seq, parts: [] };
+    scheduleSync();
+    if (partialState?.seq !== part.seq || partialState.parts.length !== part.index) return;
+    partialState.parts.push(part.data);
+    if (!part.done) return;
+    const raw = partialState.parts.join('');
+    partialState = null;
+    try {
+      const snapshot = JSON.parse(raw);
+      if (snapshot.t === 'state' && snapshot.seq === part.seq) return snapshot;
+    } catch { /* The refresh timer will request a complete snapshot. */ }
+  }
 
   function elevationAt(x, y) {
     return state?.elevations?.[y]?.[x] ?? 0;
@@ -383,13 +412,21 @@
     const rect = canvas.getBoundingClientRect();
     const cx = (clientX - rect.left) * (LOGICAL_W / rect.width);
     const cy = (clientY - rect.top) * (LOGICAL_H / rect.height);
-    if (terrainMode && state?.phase === 'playing') {
-      for (const wizard of state.wizards) {
-        if (wizard.hp <= 0 || wizard.key === me() || !canCastTerrain(wizard)) continue;
-        const { sx, sy } = toScreen(wizard.x, wizard.y);
-        if (Math.abs(cx - sx) <= 18 && cy >= sy - 58 && cy <= sy + 6) {
-          return { x: wizard.x, y: wizard.y };
+    if (state?.phase === 'playing' && state.turn === me()) {
+      if (terrainMode || aimSpell) {
+        const mine = state.wizards.find(w => w.key === me());
+        // Pick the visible wizard before the elevated floor behind the sprite.
+        for (const w of state.wizards) {
+          if (!w.hp || w.key === me() || (!terrainMode && allied(w, mine))) continue;
+          const { sx, sy } = toScreen(w.x, w.y);
+          if (Math.abs(cx - sx) <= 21 && cy >= sy - 60 && cy <= sy + 6) return { x: w.x, y: w.y };
         }
+      }
+      // A tall wall can cover a highlighted tile's center in projection.
+      const options = terrainMode ? state.terrain_targets?.[selectedSpell] : state.reachable;
+      for (const [x, y] of options || []) {
+        const { sx, sy } = toScreen(x, y);
+        if (Math.abs(cx - sx) / HALF_W + Math.abs(cy - sy) / HALF_H <= .55) return { x, y };
       }
     }
     for (let i = mapTiles.length - 1; i >= 0; i--) {
@@ -518,6 +555,16 @@
   function drawBank(sx, sy, side, drop, color, seam) {
     const outer = sx + side * HALF_W;
     tileFace(color, [[outer, sy], [sx, sy + HALF_H], [sx, sy + HALF_H + drop], [outer, sy + drop]]);
+    const stone = TERRAIN_ART;
+    if (stone.complete && stone.naturalWidth) {
+      const [u, v] = TERRAIN['#'];
+      ctx.save();
+      ctx.transform(side, -.5, 0, 1, sx, sy + HALF_H);
+      ctx.imageSmoothingEnabled = false;
+      ctx.globalAlpha = side < 0 ? .42 : .25;
+      ctx.drawImage(biomeTexture(stone, activeBiome()), u, v, 32, drop, 0, 0, HALF_W, drop);
+      ctx.restore();
+    }
     for (let y = 5; y < drop; y += LEVEL_RISE) {
       tileFace(seam, [[outer, sy + y], [sx, sy + HALF_H + y], [sx, sy + HALF_H + y + 2], [outer, sy + y + 2]]);
     }
@@ -714,6 +761,8 @@
 
     drawTileSurface(sx, sy, tile === 't' ? 'g' : (tile === 'i' || tile === 'b') ? 'w' : tile, variant);
     const key = x + ',' + y;
+    // Neighbors should not pulse in unison along an isometric diagonal.
+    const phase = (x * 23 + y * 41 + x * y * 13) % 17;
     const reveal = terrainReveal.get(key);
     const acidImpact = freezingAcid.get(key);
     const effect = acidImpact !== undefined && t < acidImpact ? { kind: 'poison' }
@@ -722,20 +771,20 @@
     if (reveal !== undefined && t >= reveal) terrainReveal.delete(key);
 
     if (effect?.kind === 'ice') {
-      drawTerrainFrame('ice', Math.floor(t / 240 + x + y) % 8, sx, sy);
+      drawTerrainFrame('ice', Math.floor(t / 240 + phase) % 8, sx, sy);
       const age = t - (iceSteps.get(key) ?? -Infinity);
       if (age >= 0 && age < 300) drawTerrainFrame('ice-step', Math.min(7, Math.floor(age / 38)), sx, sy);
     } else if (effect?.kind === 'fire') {
-      drawTerrainFrame('fire', Math.floor(t / 90 + x + y) % 8, sx, sy, effect.fused ? 1.14 : 1);
+      drawTerrainFrame('fire', Math.floor(t / 90 + phase) % 8, sx, sy, effect.fused ? 1.14 : 1);
     } else if (effect?.kind === 'frost') {
-      drawTerrainFrame('frost', Math.floor(t / 190 + x + y) % 8, sx, sy);
+      drawTerrainFrame('frost', Math.floor(t / 190 + phase) % 8, sx, sy);
     } else if (effect?.kind === 'puddle') {
-      drawTerrainFrame('puddle', Math.floor(t / 150 + x + y) % 8, sx, sy);
+      drawTerrainFrame('puddle', Math.floor(t / 150 + phase) % 8, sx, sy);
     } else if (effect?.kind === 'poison') {
       drawAcidPool(sx, sy, t, effect.fused ? 1.16 : 1, x * 17 + y * 31);
     }
     if (steamTiles.has(key) && (reveal === undefined || t >= reveal)) {
-      drawTerrainFrame('steam-screen', 4 + Math.floor(t / 165 + x + y) % 4, sx, sy - 4, 1.12);
+      drawTerrainFrame('steam-screen', 4 + Math.floor(t / 165 + phase) % 4, sx, sy - 4, 1.12);
     }
     strokeDiamond(sx, sy, tile === 'w' ? '#70a9a875' : '#172d213d', 1);
     if (tile === 'w' || tile === 'b') {
@@ -818,12 +867,16 @@
   ];
 
   // Pivot near the lowest boot pixels so a casting lean keeps its weight on the ground.
-  function castingPose(action) {
-    return action === 'water' ? 'freeze' : action === 'lightning' ? 'fireball' : action;
-  }
+  // Water sweeps low, lightning winds up high. Use unlit staff poses and the
+  // matching charge atlas instead of baking fire or ice into these casts.
+  const castFrames = {
+    water: [['idle', 1], ['arcane_blade', 1], ['arcane_blade', 2], ['arcane_blade', 3], ['arcane_blade', 4], ['idle', 4]],
+    lightning: [['idle', 3], ['arcane_blade', 2], ['hit', 1], ['arcane_blade', 3], ['arcane_blade', 5], ['idle', 0]],
+  };
 
   function wizardStance(action, frame, back, walking) {
-    const [rise, stride, staffAngle, lean] = POSES[castingPose(action)][frame];
+    const [source, index] = castFrames[action]?.[frame] ?? [action, frame];
+    const [rise, stride, staffAngle, lean] = POSES[source][index];
     const angle = lean + staffAngle * .17;
     if (walking) return { stride, angle, footX: 0, footY: 0, lift: rise * 2 };
     return {
@@ -874,10 +927,54 @@
     ctx.restore();
   }
 
-  function drawWizardFrame(wizard, x, y, mirror, back, action, frame, scale = WIZARD_SCALE) {
-    const index = (wizard * 2 + Number(back)) * wizardAtlas.framesPerWizard
-      + wizardAtlas.offsets[castingPose(action)] + frame;
+  // Pixel templates for a planted heel and a lifted toe, both rooted under
+  // the robe. Each step uses the same eight beats from either camera angle.
+  const boots = [
+    ['.####....', '.#oo#....', '.#oo#....', '.#o++#...', '.#oo++##.', '.#oooooo#', '.##ooo###', '..#####..'],
+    ['..####...', '..#oo#...', '..#oo##..', '..#o++#..', '.#ooo++#.', '.#ooo###.', '..###....', '.........'],
+  ].map(rows => {
+    const sprite = document.createElement('canvas');
+    sprite.width = 9;
+    sprite.height = 8;
+    const paint = sprite.getContext('2d');
+    const ink = { '#': '#1b1220', o: '#633d38', '+': '#af7650' };
+    rows.forEach((row, y) => [...row].forEach((v, x) => {
+      if (ink[v]) { paint.fillStyle = ink[v]; paint.fillRect(x, y, 1, 1); }
+    }));
+    return sprite;
+  });
+  const strideFrames = [
+    [-11, 0, 1, 0, 0], [-9, 0, 0, -1, 1], [-6, 0, -4, -2, 0], [-3, -1, -8, 0, -1],
+    [0, -2, -11, 0, 0], [1, -1, -9, 0, 1], [-3, 0, -6, 0, 0], [-8, 0, -3, -1, -1],
+  ];
+
+  function drawWizardFrame(wizard, x, y, mirror, back, action, frame, scale = WIZARD_SCALE, fused = false) {
+    const base = (wizard * 2 + Number(back)) * wizardAtlas.framesPerWizard;
+    if (action === 'walk') {
+      const atlas = spriteAtlases['wizard-actions'];
+      if (!atlas.complete || !atlas.naturalWidth) return;
+      const [lx, ly, rx, ry, rise] = strideFrames[frame];
+      const id = base + wizardAtlas.offsets.idle + [0, 1, 2, 3, 4, 5, 2, 1][frame];
+      ctx.save();
+      ctx.translate(Math.round(x), Math.round(y));
+      ctx.scale(mirror ? -scale : scale, scale);
+      ctx.imageSmoothingEnabled = false;
+      const hem = back ? -2 : 0;
+      ctx.drawImage(boots[Number(ly < 0)], lx, ly - 8 + hem);
+      ctx.drawImage(boots[Number(ry < 0)], rx, ry - 9 + hem);
+      ctx.drawImage(atlas, id % 16 * 136, Math.floor(id / 16) * 88, 136, 65, -68, -69 + rise, 136, 65);
+      ctx.restore();
+      return;
+    }
+    const [source, step] = castFrames[action]?.[frame] ?? [action, frame];
+    const index = base + wizardAtlas.offsets[source] + step;
     drawAtlasFrame('wizard-actions', index, 16, 136, 88, 68, 69, x, y, scale, mirror);
+    if (castFrames[action] && frame < 5) {
+      const gem = staffGemOffset(wizard, action, frame, mirror, back, scale);
+      drawImpactFrame(action, 'charge', [0, 1, 3, 5, 1][frame],
+        x + gem.x + (mirror ? -3 : 3) * scale, y + gem.y - 2 * scale,
+        scale * (frame === 2 ? .32 : .22), fused);
+    }
   }
 
   function drawTerrainFrame(kind, frame, x, y, scale = 1) {
@@ -933,7 +1030,7 @@
 
   function routeTo(tile) {
     if (!tile) return [];
-    const reachable = state.reachable;
+    const reachable = state.reachable || [];
     let point = reachable.find(([x, y]) => x === tile.x && y === tile.y);
     if (!point) return [];
     const path = [point];
@@ -996,6 +1093,10 @@
 
   function draw(realTime) {
     const t = animationTime(realTime);
+    if (battleScene && t >= battleScene.impact + BATTLE_AFTERMATH_MS) {
+      battleScene = null;
+      render();
+    }
     drawAmbience(t);
     updateTurnClock();
     ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
@@ -1153,7 +1254,7 @@
         drawBoardShield(sx, sy, Math.floor(t / 110), w.reinforced_shield ? 1 : 0.72, w.reinforced_shield);
       }
       if (pose?.release && pose.born <= t) drawConjureAura(sx, sy, pose, t);
-      drawWizardFrame(i, sx, sy + 6, direction.mirror, direction.back, action, frame);
+      drawWizardFrame(i, sx, sy + 4, direction.mirror, direction.back, action, frame, WIZARD_SCALE, pose?.fused);
       if (pose?.action === 'arcane_blade' && t >= pose.born && t < pose.release) {
         const gem = staffGemOffset(i, pose.action, CONJURE_RELEASE_FRAME, direction.mirror, direction.back);
         drawSpectralBlade(sx + gem.x, sy + 6 + gem.y, pose.fused ? 3.2 : 2, direction.mirror, pose, t);
@@ -1172,10 +1273,13 @@
         ctx.textBaseline = 'top';
         ctx.fillStyle = '#000000';
         const label = (w.team ? 'T' + w.team + ' · ' : '') + nameOf(w.key);
-        ctx.fillText(label, sx + 1, sy + 42 + 1);
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#111422ee';
+        ctx.strokeText(label, sx, sy + 42, 144);
         ctx.fillStyle = w.key === me() ? '#ffd54a' : '#fff';
         if (w.team) ctx.fillStyle = teamColors[w.team];
-        ctx.fillText(label, sx, sy + 42);
+        ctx.fillText(label, sx, sy + 42, 144);
       }
     });
 
@@ -1213,6 +1317,10 @@
     ctx.save();
     ctx.globalAlpha *= opacity;
     drawTerrainFrame(reinforced ? 'reinforced-seal' : 'seal', frame % 8, x, y);
+    if (reinforced) {
+      const glint = [0, 1, 2, 3, 3, 2, 1, 0][frame % 8];
+      drawDecorFrame(3, glint, x + [22, 17, 0, -17, -22, -17, 0, 17][frame % 8], y + 2);
+    }
     ctx.restore();
   }
 
@@ -1318,7 +1426,7 @@
     const [x, y] = position;
     const effect = board.terrain?.find(tile => tile.x === x && tile.y === y);
     return {
-      key: wizard.key, hp, index: state.wizards.indexOf(wizard),
+      key: wizard.key, hp, reinforced: wizard.reinforced_shield, index: state.wizards.indexOf(wizard),
       tile: board.map?.[y]?.[x] ?? 'g', level: board.elevations?.[y]?.[x] ?? 0,
       effect: effect?.kind, fusedTerrain: effect?.fused,
       steam: board.steam?.some(([sx, sy]) => sx === x && sy === y),
@@ -1527,7 +1635,7 @@
     const left = 34, top = 34, width = LOGICAL_W - 68, height = LOGICAL_H - 68;
     const y = top + height - 140;
     const near = scene.spell === 'arcane_blade';
-    const solo = scene.spell === 'shield' || scene.ground;
+    const solo = !scene.target;
     const attacker = LOGICAL_W / 2 - (solo ? 0 : near ? 145 : 330);
     const defender = LOGICAL_W / 2 + (near ? 145 : 330);
     const landed = t >= scene.impact;
@@ -1544,42 +1652,15 @@
     ctx.fillRect(left + 3, top + 3, width - 6, height - 6);
     ctx.fillStyle = biome.sky[0];
     ctx.fillRect(left + 8, top + 8, width - 16, height - 16);
-    ctx.fillStyle = biome.sky[3];
-
-    // Draw distant ridges in stepped columns to keep the pixel-art silhouette.
     const horizon = top + 358;
-    const snowy = biome.growth === 'snow';
-    const desert = biome.growth === 'cactus';
-    const river = state?.arena === 'River Crossing';
-    ctx.fillStyle = biome.sky[5];
-    ctx.fillRect(left + width - 120, top + 54, 24, 24);
-    ctx.fillRect(left + width - 124, top + 60, 32, 12);
-    for (let i = 0; i < 177; i++) {
-      const x = left + 12 + i * 8;
-      const ridge = 42 + Math.round((Math.sin(i * .15) * 16 + Math.sin(i * .33) * 10) / 4) * 4;
-      ctx.fillStyle = biome.sky[2];
-      ctx.fillRect(x, horizon - ridge, 8, ridge);
-      if (snowy && ridge >= 48) {
-        ctx.fillStyle = biome.sky[5];
-        ctx.fillRect(x, horizon - ridge, 8, 6);
-      }
-      ctx.fillStyle = biome.sky[4];
-      const bank = 12 + 4 * Math.round(Math.sin(i * .21 + 1) * 2);
-      ctx.fillRect(x, horizon - bank, 8, bank);
-    }
-    for (let i = 0; i < 24 && !river; i++) {
-      const x = left + 36 + i * 59;
-      const h = 14 + i * 11 % 22;
-      ctx.fillStyle = biome.sky[1];
-      ctx.fillRect(x, horizon - h, 6, h + 4);
-      if (desert) {
-        ctx.fillRect(x - 5, horizon - h + 7, 16, 4);
-        ctx.fillRect(x - 5, horizon - h + 3, 4, 7);
-      } else {
-        for (let tier = 0; tier < 3; tier++) {
-          const spread = 4 + tier * 3;
-          ctx.fillRect(x + 3 - spread, horizon - h + tier * 4, spread * 2, 5);
-        }
+    // Crop the arena skyline at the native pixel grid, including its weather layer.
+    const art = spriteAtlases['arena-backgrounds'];
+    const base = Math.max(0, Object.keys(biomes).indexOf(state.arena)) * 17;
+    if (art.complete && art.naturalWidth) {
+      ctx.imageSmoothingEnabled = false;
+      for (const index of [base, base + 1 + Math.floor(t / 180) % 16]) {
+        ctx.drawImage(art, index % 4 * 384, Math.floor(index / 4) * 240 + 44,
+          384, 104, left + 8, top + 8, width - 16, horizon - top - 8);
       }
     }
     const split = LOGICAL_W / 2;
@@ -1601,7 +1682,7 @@
     const duelScale = 5;
 
     const character = (wizard, x, sy, mirror, action, frame) => {
-      drawWizardFrame(wizard.index, x, sy, mirror, false, action, frame, duelScale);
+      drawWizardFrame(wizard.index, x, sy, mirror, false, action, frame, duelScale, scene.fused);
     };
     const recoil = landed && !scene.blocked && scene.damage > 0 ? Math.sin(contact * Math.PI) * 38 : 0;
     const contactShadow = (x, sy) => {
@@ -1618,10 +1699,20 @@
     if (!solo) contactShadow(defender + recoil, defenderY);
     character(scene.caster, attacker, attackerY, false, poseFrame < 0 ? 'idle' : scene.spell,
       poseFrame < 0 ? Math.floor(elapsed / 145) % POSES.idle.length : poseFrame, scene.pose.color);
-    if (solo) {
+    if (solo || scene.ground) {
+      const hit = scene.groundHit;
+      if (scene.target) {
+        const reaction = hit.blocked ? 'shield' : hit.down ? 'fall' : 'hit';
+        const reacts = landed && (hit.blocked || hit.damage > 0);
+        const frame = reacts ? Math.min(POSES[reaction].length - 1, Math.floor(contact * POSES[reaction].length))
+          : Math.floor(elapsed / 145) % POSES.idle.length;
+        character(scene.target, defender, defenderY, true, reacts ? reaction : 'idle', frame);
+        drawDuelHud(scene.target, left + width - 366, top + 22, hit.hp_before - hit.damage * contact);
+        if (landed && hit.blocked) drawHeraldicShield(defender, defenderY - 105, t - scene.impact, progress, scene.target.reinforced);
+      }
       if (scene.ground) {
-        const x = attacker + 212;
-        const y = attackerY + 8;
+        const x = scene.target ? defender : attacker + 212;
+        const y = (scene.target ? defenderY : attackerY) + 8;
         if (landed) {
           const elapsed = t - scene.impact;
           if (scene.ground.lightningTiles) {
@@ -1654,7 +1745,20 @@
       } else if (landed) {
         drawHeraldicShield(attacker, attackerY - 122, t - scene.impact, progress, scene.fused);
       }
-      drawDuelHud(scene.caster, left + 26, top + 22, scene.caster.hp);
+      drawDuelHud(scene.caster, left + 26, top + 22, hit && !scene.target ? hit.hp_before - hit.damage * contact : scene.caster.hp);
+      if (hit && landed) {
+        const result = hit.blocked ? 'BLOCKED' : hit.soaked ? 'WET' : '−' + hit.damage + ' HP'
+          + (hit.down ? ' · DOWN' : hit.poisoned ? ' · POISONED' : hit.conducts ? ' · CONDUCTED'
+            : scene.ground.explosion || scene.spell === 'fireball' && scene.target?.effect === 'fire' ? ' · BURNING' : '');
+        ctx.fillStyle = '#151922';
+        ctx.fillRect(split - 151, top + 90, 302, 58);
+        ctx.fillStyle = '#ffe8c2';
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 20px ui-monospace, monospace';
+        ctx.fillText(result, split, top + 109, 290);
+        ctx.font = 'bold 14px ui-monospace, monospace';
+        ctx.fillText(scene.victimCount + (scene.victimCount === 1 ? ' WIZARD' : ' WIZARDS') + ' AFFECTED', split, top + 134);
+      }
       ctx.fillStyle = '#151922';
       ctx.fillRect(split - 128, top + 23, 256, 56);
       ctx.fillStyle = duelEffectColors[scene.spell][3];
@@ -1706,7 +1810,7 @@
       ctx.fillText(result, split, top + 114);
       if (scene.heightBonus || scene.conducts || scene.extinguished || scene.soaked || scene.wetCombo) {
         ctx.font = 'bold 17px ui-monospace, monospace';
-        const effect = scene.wetCombo ? (scene.conducts ? 'WET COMBO · +3 DAMAGE' : 'WET COMBO · −2 MOVES')
+        const effect = scene.wetCombo ? (scene.conducts ? (scene.fused ? 'WET · +3 BEFORE FUSION' : 'WET COMBO · +3 DAMAGE') : 'WET COMBO · −2 MOVES')
           : scene.conducts ? 'CONDUCTED THROUGH WATER OR ICE' : scene.extinguished ? 'DOUSED · WET'
           : scene.soaked ? 'WET' : 'HIGH GROUND';
         ctx.fillText(effect, split, top + 145, 294);
@@ -1722,6 +1826,13 @@
         ctx.font = 'bold 15px ui-monospace, monospace';
         ctx.fillStyle = '#f9e6c9';
         ctx.fillText('TO HIT: ' + guaranteedHitRoll(scene.hitChance) + '+', split, top + 290);
+        if (landed && scene.edgeRoll) {
+          const passed = scene.edgeRoll <= scene.edgeNeeded;
+          ctx.fillStyle = '#151922';
+          ctx.fillRect(split - 139, top + 307, 278, 29);
+          ctx.fillStyle = passed ? '#a9ed9e' : '#ffb7a4';
+          ctx.fillText('ACCURACY ' + scene.edgeRoll + '/5 · NEED ≤' + scene.edgeNeeded + (passed ? ' · PASS' : ' · FAIL'), split, top + 322);
+        }
       }
     }
     ctx.restore();
@@ -1846,6 +1957,8 @@
     else status.textContent = 'The arena is open';
 
     const player = playing ? state.wizards.find(w => w.key === me() && w.hp > 0) : null;
+    if (player?.wet) status.textContent += ' · Wet ×' + player.wet_turns;
+    if (player?.chilled) status.textContent += ' · Chilled (−' + player.chill_penalty + ' moves)';
     if (player?.team) status.textContent += ' · Team ' + player.team;
     if (player?.burning) status.textContent += ' · Burning (3 HP next turn)';
     if (player?.poison_turns) {
@@ -1887,8 +2000,9 @@
 
     const endTurn = $('end-turn');
     endTurn.hidden = !myTurn;
-    endTurn.disabled = waiting;
+    endTurn.disabled = waiting || Boolean(battleScene);
     endTurn.onclick = () => {
+      if (battleScene || waiting) return;
       waiting = true;
       render();
       send({ t: 'end' }).catch(() => { waiting = false; render(); });
@@ -1898,15 +2012,15 @@
     if (playing) {
       const caster = state.wizards.find(w => w.key === me());
       const bonus = caster?.accuracy_bonus || 0;
-      const disabled = !myTurn || waiting || state.attack_used;
+      const disabled = !myTurn || waiting || state.attack_used || Boolean(battleScene);
       const hotbar = document.createElement('div');
       hotbar.className = 'spell-hotbar';
       hotbar.setAttribute('role', 'group');
       hotbar.setAttribute('aria-label', 'Spell cards');
       const terrainControls = {
-        fireball: ['ignite', 'Ignite ground', '5 tiles max · 2 rounds · 3 HP on entry'],
-        freeze: ['ice', 'Freeze Terrain', 'Ice crossing · hostile frost costs +1 move'],
-        poison: ['acid', 'Acid Pool', '5 tiles max · 2 rounds · Poisons on entry'],
+        fireball: ['ignite', 'Ignite Ground', '2 on cast · 3 on entry · burn 3 · 2 rounds'],
+        freeze: ['ice', 'Freeze Terrain', '2 on cast · +1 move cost · ice bridges'],
+        poison: ['acid', 'Acid Pool', '2 on contact + 2 next turn · 2 rounds'],
         lightning: ['lightning', 'Ground Lightning', 'X pattern · 2 HP · +3 vs Wet/water/ice'],
         water: ['water', 'Create Puddle', 'Cross · 1 round · Applies Wet'],
       };
@@ -1930,7 +2044,7 @@
         if (duplicate && !fusedSpell && !state.attack_used) {
           const fusionName = id === 'shield' ? 'Shield' : spells[id].name;
           const fusionDetail = id === 'shield' ? 'Blocks all casts until next turn'
-            : id === 'arcane_blade' ? 'Arcane Spear · +3 HP · d20 target −1'
+            : id === 'arcane_blade' ? 'Arcane Spear · +3 damage · d20 target −1'
             : '+20% damage · d20 target −1';
           const fusion = spellSlot(id, id, 'Fuse 2 × ' + fusionName, fusionDetail, null, disabled, () => {
             waiting = true;
@@ -1946,7 +2060,7 @@
           const reinforced = fusedSpell === 'shield';
           if (reinforced) column.classList.add('fused-card');
           const detail = reinforced ? 'Blocks all casts until next turn'
-            : caster?.shielded ? 'Already active' : 'Blocks one hit';
+            : caster?.shielded ? 'Already active' : 'Blocks one spell impact';
           const face = spellSlot('shield', 'shield', reinforced ? 'Reinforced Shield' : 'Shield', detail, null,
             disabled || (caster?.shielded && !reinforced), () => {
               waiting = true;
@@ -1967,13 +2081,22 @@
         const damage = spear ? '9–11 damage' : fused ? spell.damage.replace(/\d+/g, value => boostedDamage(Number(value), true)) : spell.damage;
         const hit = guaranteedHitRoll(chance);
         const detail = 'R' + spell.range + ' · d20 ' + hit + '+ · ' + damage.replace(' damage', ' HP')
-          + (fused && id === 'fireball' ? ' · Crit max 23' : id === 'poison' ? ' + poison' : id === 'water' ? ' · Applies Wet' : id === 'lightning' ? ' · +3 vs Wet/water/ice' : '');
+          + (fused && id === 'fireball' ? ' · Crit max 23' : id === 'poison' ? ' · 2 HP × 2 turns'
+            : id === 'water' ? ' · Wet + douse' : id === 'freeze' ? ' · −1 move, −2 vs Wet'
+            : id === 'lightning' ? (fused ? ' · 10–14 vs Wet/ice' : ' · +3 vs Wet/water/ice') : '');
         column.append(spellSlot(id, id, spear ? 'Arcane Spear' : spell.name + (fused ? ' +' : ''), detail, myTurn && !state.attack_used && !terrainMode && aimSpell && selectedSpell === id,
           disabled, () => { selectedSpell = id; terrainMode = false; aimSpell = true; render(); }));
         if (terrainControls[id]) {
           const [icon, name, effect] = terrainControls[id];
           const active = terrainMode && selectedSpell === id;
-          const face = spellSlot(icon, id, name + (fused ? ' +' : ''), fused ? '+20% impact and contact damage' : effect, active, disabled,
+          const fusedEffect = {
+            fireball: '3 on cast · 4 on entry · burn 3 · 2 rounds',
+            poison: '3 on contact + 2 next turn · 2 rounds',
+            freeze: '3 on cast · +1 move cost · ice bridges',
+            lightning: 'X pattern · 3 HP · 6 vs Wet/water/ice',
+            water: 'Cross · 2 rounds · Applies Wet',
+          };
+          const face = spellSlot(icon, id, name + (fused ? ' +' : ''), fused ? fusedEffect[id] : effect, active, disabled,
             () => { selectedSpell = id; terrainMode = !active; aimSpell = false; render(); });
           face.classList.add('terrain-side');
           column.append(face);
@@ -2036,8 +2159,9 @@
           : l.spell === 'freeze' ? ' freezes ' + (l.tiles?.length || 1) + ' tiles'
           : (l.spell === 'lightning' ? ' strikes ' : l.spell === 'water' ? ' splashes water over ' : l.spell === 'poison' ? ' spills acid over ' : ' ignites ') + (l.tiles?.length || 1) + ' tiles');
         const victims = Array.isArray(l.affected) ? l.affected : l.affected ? [l.affected] : [];
-        const steam = (l.neutralized?.length || 0) + (l.steamed?.length || 0);
-        return cast + (steam ? ' · steam on ' + steam + ' tile(s)' : '') + (l.solidified?.length ? ' · freezes acid' : '') + victims.map(hit => ' · ' + nameOf(hit.who)
+        const steam = l.steamed?.length || 0;
+        const canceled = l.neutralized?.length || 0;
+        return cast + (canceled ? ' · neutralized ' + canceled + ' tile(s)' : '') + (steam ? ' · steam on ' + steam + ' tile(s)' : '') + (l.solidified?.length ? ' · freezes acid' : '') + victims.map(hit => ' · ' + nameOf(hit.who)
           + (hit.blocked ? ' blocks with Shield' : hit.soaked ? ' becomes Wet' : ' takes ' + hit.damage
             + (hit.poisoned ? ' poison damage and is poisoned' : l.spell === 'freeze' ? ' frost damage'
               : l.spell === 'lightning' ? ' lightning damage' + (hit.wet_combo ? ' (Wet combo)' : hit.conducts ? ' (conduction)' : '') : ' burn damage'))).join('');
@@ -2053,7 +2177,7 @@
         if (l.blocked) return nameOf(l.target) + ' blocks ' + spells[l.spell].name + ' with Shield' + roll + edge;
         return nameOf(l.by) + ' casts ' + (l.fused && l.spell === 'arcane_blade' ? 'Arcane Spear' : spells[l.spell].name + (l.fused ? ' +' : '')) + ' on ' + nameOf(l.target)
           + (l.damage ? (l.critical ? ' · critical hit for ' : ' · hits for ') + l.damage : ' · misses')
-          + roll + edge + (l.conducts ? (l.wet_combo ? ' · Wet combo (+3 damage)' : ' · conducts through water or ice') : '')
+          + roll + edge + (l.conducts ? (l.wet_combo ? (l.fused ? ' · Wet combo (+3 before fusion)' : ' · Wet combo (+3 damage)') : ' · conducts through water or ice') : '')
           + (l.extinguished ? ' · extinguishes fire' : '') + (l.soaked ? ' · applies Wet' : '')
           + (l.chill_penalty ? ' · loses ' + l.chill_penalty + ' move' + (l.chill_penalty > 1 ? 's' : '') + ' next turn' : '') + (l.poisoned ? ' · poisoned for 2 turns' : '');
       }
@@ -2075,6 +2199,10 @@
       $('hint').textContent = '';
       return;
     }
+    if (battleScene) {
+      $('hint').textContent = 'Resolving ' + (battleScene.spell === 'shield' ? 'Shield' : spells[battleScene.spell].name) + '…';
+      return;
+    }
     if (state.turn !== me()) {
       $('hint').textContent = 'Waiting for ' + nameOf(state.turn) + '…';
       return;
@@ -2083,17 +2211,19 @@
       const fused = state.cards?.fused === selectedSpell;
       const frost = boostedDamage(2, fused);
       const poison = boostedDamage(2, fused);
-      const fire = boostedDamage(3, fused);
+      const fire = boostedDamage(2, fused);
       const blast = boostedDamage(6, fused);
       const lightning = selectedSpell === 'lightning';
       const water = selectedSpell === 'water';
-      const target = (water ? 'Create Puddle · 1 round · Applies Wet' : lightning ? 'Ground Lightning · X · 2 damage · +3 vs Wet/water/ice' : selectedSpell === 'freeze' ? 'Freeze Terrain · 2 rounds · ice bridges and hostile frost'
+      const target = (water ? 'Create Puddle · ' + (fused ? '2 rounds' : '1 round') + ' · Applies Wet'
+        : lightning ? 'Ground Lightning · X · ' + boostedDamage(2, fused) + ' damage · ' + boostedDamage(5, fused) + ' on Wet/water/ice'
+        : selectedSpell === 'freeze' ? 'Freeze Terrain · ' + frost + ' on cast · 2 rounds · hostile frost slows movement'
         : selectedSpell === 'poison' ? 'Acid Pool · ' + poison + ' on contact and 2 next turn'
-        : 'Ignite Ground · ' + fire + ' on contact and 3 next turn') + (fused ? ' · Fused' : '');
+        : 'Ignite Ground · ' + fire + ' on cast and 3 next turn') + (fused ? ' · Fused' : '');
       const marked = state.terrain_targets?.[selectedSpell]?.find(([x, y]) => x === hover?.x && y === hover?.y);
       const footprint = marked?.[2];
       const explosion = marked?.[3];
-      const steam = marked?.[4]?.length || 0;
+      const neutralizedCount = marked?.[4]?.length || 0;
       const steamed = marked?.[5] || [];
       const solidified = selectedSpell === 'freeze' ? (footprint || []).filter(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'poison').length : 0;
       const viewer = state.wizards.find(w => w.key === me());
@@ -2107,7 +2237,7 @@
         const makesSteam = steamed.some(([x, y]) => x === w.x && y === w.y);
         const damage = makesSteam ? 'Steam · blocks Fireball through this tile'
           : selectedSpell === 'freeze' && onWaterOrIce ? 'No frost damage on water or ice'
-          : w.reinforced_shield || (lightning && w.shielded) ? 'Shield blocks the impact'
+          : w.shielded ? 'Shield blocks the impact'
           : water ? 'Applies Wet'
           : lightning ? lightningDamage + ' lightning damage' + (w.wet ? ' · consumes Wet' : conducts ? ' · conduction' : '')
           : selectedSpell === 'freeze' ? frost + ' frost damage' : canceled ? fire + ' fire damage'
@@ -2115,7 +2245,7 @@
         return ' · ' + (w.key === me() ? 'you' : nameOf(w.key)) + ': ' + damage;
       }).join('');
       const preview = (explosion ? 'Toxic explosion · ' + footprint.length + ' tiles' : target)
-        + (steam ? ' · neutralizes ' + steam + (steam === 1 ? ' tile' : ' tiles') : '')
+        + (neutralizedCount ? ' · neutralizes ' + neutralizedCount + (neutralizedCount === 1 ? ' tile' : ' tiles') : '')
         + (steamed.length ? ' · steam blocks Fireball through ' + steamed.length + ' tile(s)' : '')
         + (solidified ? ' · freezes acid on ' + solidified + ' tile(s)' : '');
       $('hint').textContent = canCastTerrain(hover) ? preview + exposure + ' · click to cast' : target + ' · choose a marked tile';
@@ -2134,9 +2264,9 @@
       const easierBy = spellHitRoll(selectedSpell, accuracy) - needed;
       const odds = 'd20 ' + needed + '+ to hit' + borderline + ' · 20 crit'
         + (easierBy ? ' · high ground lowers target by ' + easierBy : '');
-      const combo = selectedSpell === 'water' ? ' · Applies Wet'
+      const combo = foe.shielded ? ' · Shield will block a hit' : selectedSpell === 'water' ? ' · Applies Wet'
         : selectedSpell === 'lightning' && (target?.wet || target?.conductive)
-          ? (target.wet ? ' · Wet combo: +3 damage' : ' · +3 conduction damage')
+          ? (state.cards?.fused === 'lightning' ? ' · Conducts: 10–14 HP' : target.wet ? ' · Wet combo: +3 damage' : ' · +3 conduction damage')
         : selectedSpell === 'freeze' && target?.wet ? ' · Wet combo: −2 moves next turn' : '';
       const spellName = selectedSpell === 'arcane_blade' && state.cards?.fused === selectedSpell
         ? 'Arcane Spear' : spells[selectedSpell].name;
@@ -2147,7 +2277,7 @@
       const mover = state.wizards.find(w => w.key === me());
       const attacks = projectedAttacks(hover);
       const acid = path.some(([x, y]) => tileEffects.get(x + ',' + y)?.kind === 'poison');
-      const forecast = state.attack_used || !aimSpell ? '' : burn >= mover.hp ? ' · lethal route'
+      const forecast = burn >= mover.hp ? ' · LETHAL ROUTE' : state.attack_used || !aimSpell ? ''
         : ' · From here, ' + spells[selectedSpell].name + ': ' + (attacks.length
           ? attacks.map(({ foe, roll }) => nameOf(foe.key) + ' ' + roll + '+').join(' / ')
           : 'no targets');
@@ -2190,7 +2320,7 @@
 
   canvas.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
-    if (!state || state.phase !== 'playing' || state.turn !== me() || waiting || currentBattle(animationTime())) return;
+    if (!state || state.phase !== 'playing' || state.turn !== me() || waiting || battleScene) return;
     const tile = canvasTile(ev);
     if (!tile) return;
     if (terrainMode) {
@@ -2201,12 +2331,13 @@
       return;
     }
     const foe = foeAt(tile);
-    if (aimSpell && foe && !targetReason(foe)) {
+    if (aimSpell && foe) {
+      if (targetReason(foe)) return;
       waiting = true; render();
       send({ t: 'attack', target: foe.key, spell: selectedSpell }).catch(() => { waiting = false; render(); });
       return;
     }
-    if (state.reachable.some(r => r[0] === tile.x && r[1] === tile.y)) {
+    if (state.reachable?.some(r => r[0] === tile.x && r[1] === tile.y)) {
       waiting = true; render();
       send({ t: 'move', x: tile.x, y: tile.y }).catch(() => { waiting = false; render(); });
     }
@@ -2268,15 +2399,24 @@
           duration: ACID_SPLASH_MS, to: toScreen(x, y),
         });
       }
-      if (caster.key === me() || (lightning && victims.some(hit => hit.who === me()))) battleScene = {
+      // Each victim sees their own impact. The caster sees the primary victim.
+      const personal = victims.find(hit => hit.who === me());
+      const focus = personal ?? victims.find(hit => hit.x === last.x && hit.y === last.y) ?? victims[0];
+      const victim = focus && state.wizards.find(w => w.key === focus.who && w.key !== caster.key);
+      const centerX = victim ? focus.x : last.x;
+      const centerY = victim ? focus.y : last.y;
+      if (caster.key === me() || personal) battleScene = {
+        target: victim && duelWizard(victim, [focus.x, focus.y], focus.hp_before - focus.damage),
+        targetBefore: victim && previous && duelWizard(victim, [focus.x, focus.y], focus.hp_before, previous),
+        groundHit: focus, victimCount: victims.length,
         pose: poses.get(caster.key), impact, spell: last.spell, caster: duelWizard(caster), fused: last.fused,
         casterBefore: previous && duelWizard(caster, undefined, undefined, previous),
         ground: {
           tileCount: (last.tiles?.length || 1) - neutralized.length - (lightning ? 0 : tileReactions.size),
           explosion: last.explosion, steam: neutralized.length > 0,
-          lightningTiles: lightning ? last.tiles.map(([x, y]) => [x - last.x, y - last.y, tileReactions.get(x + ',' + y)]) : null,
+          lightningTiles: lightning ? last.tiles.map(([x, y]) => [x - centerX, y - centerY, tileReactions.get(x + ',' + y)]) : null,
           reactions: lightning ? [] : (last.tiles || []).filter(([x, y]) => tileReactions.has(x + ',' + y))
-            .map(([x, y]) => [x - last.x, y - last.y, tileReactions.get(x + ',' + y)]),
+            .map(([x, y]) => [x - centerX, y - centerY, tileReactions.get(x + ',' + y)]),
         },
       };
       for (const [x, y] of neutralized) {
@@ -2315,7 +2455,7 @@
       const w = state.wizards.find(z => z.key === last.who);
       if (!w) return;
       const tile = toScreen(w.x, w.y);
-      const release = startConjure(w, 'shield', null, now);
+      const release = startConjure(w, 'shield', null, now, last.fused);
       if (w.key === me()) battleScene = {
         pose: poses.get(w.key), impact: release, spell: 'shield', caster: duelWizard(w), fused: last.fused,
       };
@@ -2337,7 +2477,7 @@
         target: duelWizard(w, last.target_pos, last.hp_after),
         targetBefore: previous && last.extinguished && duelWizard(w, last.target_pos, last.hp_before, previous),
         damage: last.damage, blocked: last.blocked, reinforcedBlock: w.reinforced_shield, hpBefore: before, hpAfter: last.hp_after ?? w.hp,
-        die: last.die, critical: last.critical, heightBonus: last.height_bonus, hitChance: last.hit_chance,
+        die: last.die, edgeRoll: last.edge_roll, edgeNeeded: last.edge_needed, critical: last.critical, heightBonus: last.height_bonus, hitChance: last.hit_chance,
         conducts: last.conducts, extinguished: last.extinguished, soaked: last.soaked, wetCombo: last.wet_combo,
       };
       if (last.blocked && w.reinforced_shield) {
@@ -2368,10 +2508,13 @@
   activity.on('instance.update', (next) => { info = next; render(); });
   activity.on('instance.message', (e) => {
     if (!info || e.from !== info.app) return;
-    const d = e.data || {};
+    const d = e.data?.t === 'state_part' ? receivePart(e.data) : e.data;
+    if (!d) return;
     heardFromApp = true;
     if (d.t === 'state') {
       if (state && d.seq < state.seq) return;
+      clearTimeout(syncTimer);
+      partialState = null;
       const fresh = state !== null && d.seq > state.seq;
       if (d.phase === 'playing' && state && state.phase !== 'playing') {
         walking.clear();
@@ -2390,6 +2533,9 @@
         terrainMode = false;
       }
       const previous = state;
+      for (const effect of d.terrain || []) {
+        if (effect.owner_index != null) effect.owner = d.wizards[effect.owner_index]?.key;
+      }
       state = d;
       lastAmbienceFrame = -1;
       tileEffects = new Map((d.terrain || []).map(e => [e.x + ',' + e.y, e]));
@@ -2415,13 +2561,15 @@
       if (fresh) {
         // Keep a cast visible if an end-turn or move arrives in the same snapshot.
         const duel = d.log?.findLast(action => action.seq > previous.seq &&
-          (action.k === 'attack' && (action.by === me() || action.target === me()) ||
+          (action.k === 'terrain' && (action.by === me() || action.affected?.some(hit => hit.who === me())) ||
+            action.k === 'attack' && (action.by === me() || action.target === me()) ||
             action.k === 'shield' && action.who === me()));
         if (duel && duel.seq !== d.last?.seq) animate(duel, previous);
         if (d.last) animate(d.last, previous);
       }
       render();
     } else if (d.t === 'error') {
+      clearTimeout(syncTimer);
       waiting = false;
       render();
       $('hint').textContent = d.message;
