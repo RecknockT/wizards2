@@ -27,8 +27,21 @@ async function check(bridgeName) {
     setAttribute() {}, append() {}, appendChild() {}, replaceChildren() {},
     addEventListener() {}, getContext() { return { fillRect() {} }; },
   });
+  let draws = 0;
+  const canvas = new Proxy({ globalAlpha: 1 }, {
+    get(target, key) {
+      if (key in target) return target[key];
+      return (...args) => {
+        if (key === 'drawImage') draws++;
+        for (const value of args) {
+          if (typeof value === 'number') assert.ok(Number.isFinite(value), String(key));
+        }
+      };
+    },
+  });
   const arena = {
     ...element(),
+    getContext() { return canvas; },
     addEventListener(name, fn) { input[name] = fn; },
     getBoundingClientRect() { return { left: 5, top: 3, width: 756, height: 410 }; },
   };
@@ -44,6 +57,7 @@ async function check(bridgeName) {
   });
   script.runInContext(context);
   const run = expr => vm.runInContext(expr, context);
+  run('for (const sheet of Object.values(spriteAtlases)) Object.assign(sheet, { complete: true, naturalWidth: 1 })');
   const deliver = data => listeners['instance.message']({ from: 'bot', data });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.shift().t, 'hello');
@@ -85,6 +99,28 @@ async function check(bridgeName) {
     deliver({ ...state, seq: run('state.seq') + 1, last });
     assert.equal(run('battleScene.target.key'), 'a');
     assert.equal(run('battleScene.spell'), spell);
+    checkAnimation();
+    assert.ok(draws > 0);
+  }
+  function checkAnimation() {
+    draws = 0;
+    run(`{
+      const { pose, impact } = battleScene;
+      for (let t = pose.born; t < impact + BATTLE_AFTERMATH_MS; t += 35) {
+        drawBattleScene(t);
+        for (const cast of casts) drawSpellEffect(cast, t);
+      }
+    }`);
+  }
+  for (const spell of ['fireball', 'freeze', 'arcane_blade', 'water', 'poison', 'lightning', 'shield']) {
+    for (const fused of [false, true]) {
+      const last = spell === 'shield' ? { k: 'shield', who: 'a', fused }
+        : { k: 'attack', by: 'b', target: 'a', spell, fused, damage: 3, die: 16, hit_chance: 75 };
+      deliver({ ...state, seq: run('state.seq') + 1, last });
+      assert.equal(run('battleScene.spell'), spell);
+      checkAnimation();
+      assert.ok(draws > 0);
+    }
   }
   console.log('Passed activity checks for ' + bridgeName);
 }
