@@ -11,18 +11,18 @@ mod game;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use discordia_bot::protocol::{
+use gromi_bot::protocol::{
     ActivityCapability, ActivityInstance, ActivityManifest, ActivityRole, AppManifest, Id,
     ServerMessage,
 };
-use discordia_bot::{Bot, BotIdentity};
+use gromi_bot::{Bot, BotIdentity};
 use game::Game;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// Bump with every change to `index.html`: a host keeps a manifest only if it
 /// is newer than the one it holds.
-const VERSION: u64 = 86;
+const VERSION: u64 = 87;
 const BUNDLE: &str = include_str!("index.html");
 const MAX_ACTION_BYTES: usize = 1024;
 const ACTIONS_PER_SECOND: u8 = 10;
@@ -30,7 +30,7 @@ const ACTIONS_PER_SECOND: u8 = 10;
 fn manifest() -> AppManifest {
     AppManifest {
         name: "Wizards 2".into(),
-        description: "A turn-based arena: roll initiative, then move up to 3 steps and cast Fireball, Freeze, Arcane Blade, Poison, or Shield once per turn - each spell cast raises that wizard's accuracy by 1% - until one stands.".into(),
+        description: "A turn-based isometric arena for 2 to 4 players on Gromi. Draw and fuse spell cards, combine terrain effects and battle in Free for All or 2 vs 2.".into(),
         icon: "\u{1F9D9}".into(),
         version: VERSION,
         permissions: Vec::new(),
@@ -320,8 +320,19 @@ async fn send_table(
 
 
 #[cfg(test)]
-mod input_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn activity_meets_gromi_manifest_and_bundle_requirements() {
+        use gromi_bot::protocol::{MAX_BUNDLE_BYTES, validate_manifest};
+
+        let app = validate_manifest(manifest()).expect("Gromi should accept the manifest");
+        let activity = app.activity.expect("Wizards 2 must register an activity");
+        assert_eq!(activity.max_players as usize, game::MAX_PLAYERS);
+        assert!(activity.capabilities.contains(&ActivityCapability::Instance));
+        assert!(BUNDLE.len() <= MAX_BUNDLE_BYTES);
+    }
 
     #[test]
     fn action_intake_checks_membership_size_json_and_rate() {

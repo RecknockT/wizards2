@@ -1,11 +1,11 @@
 [package]
 name = "wizards2"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-discordia-bot = { git = "https://github.com/ssotomayor/discordia.git", rev = "3d11d8c5fbb071f226b57f08e4195314a77c9845" }
+gromi-bot = { git = "https://github.com/ssotomayor/gromi.git", rev = "49d0f21788fa38619a48e86dd936e13beb9daa6e" }
 hex = "0.4"
 rand = "0.8"
 serde_json = "1.0.157"

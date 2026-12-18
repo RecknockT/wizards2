@@ -1,4 +1,4 @@
-# Wizards 2 for Discordia
+# Wizards 2 for Gromi
 
 A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 battlefield from one of four templates, with randomized obstacles and three elevation levels. Wizards face the direction they move, and each turn lasts 30 seconds. Choose Free for All with 2–4 players or 2 vs 2 with four players. Team mode pairs the first two seats against the last two and ends when one team remains. Each wizard draws three cards per turn and can play one spell. Inspect the draw and discard piles to plan your next turn, or fuse two matching cards in hand.
 
@@ -8,7 +8,11 @@ A turn-based isometric arena for 2 to 4 players. Each game generates an 11×11 b
 
 ## Run the bot
 
-You need Git, Rust 1.100 or later, and a Discordia server that supports third-party activities. Build and start the bot from this repository.
+You need a Gromi server that supports third-party activities. Download the Windows or Linux x64 binary from [Releases](https://github.com/RecknockT/wizards2/releases/latest). The bot includes the game and its artwork.
+
+On Windows, run `./wizards2-windows-x64.exe ws://127.0.0.1:9000` in PowerShell. On Linux, run `chmod +x wizards2-linux-x64` once, then `./wizards2-linux-x64 ws://127.0.0.1:9000`. When upgrading, stop the previous bot and start the new one from the same working directory to reuse its key.
+
+To build from source, install Git and Rust 1.100 or later and run these commands from this repository.
 
 ~~~sh
 cargo build --release --locked
@@ -30,6 +34,6 @@ The bot registers the app manifest and provides the HTML bundle when the server 
 
 ## Development
 
-Run `cargo test --locked` to verify the game rules. If you change the HTML, increment `VERSION` in `src/main.rs` before deploying so Discordia picks up the new version.
+Run `cargo test --locked` to verify the game rules. If you change the HTML, increment `VERSION` in `src/main.rs` before deploying so Gromi picks up the new version.
 
-Wizards 2 is based on the Wizards example from [Discordia](https://github.com/ssotomayor/discordia). The project uses the SDK from a pinned revision of that repository.
+Wizards 2 is based on the Wizards example from [Gromi](https://github.com/ssotomayor/gromi). The project uses the SDK from a pinned revision of that repository.

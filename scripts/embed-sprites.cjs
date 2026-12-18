@@ -19,7 +19,7 @@ for (const name of atlases) {
 }
 
 const size = Buffer.byteLength(html, 'utf8');
-if (size > 2 * 1024 * 1024) throw new Error('Discordia HTML bundle exceeds 2 MiB: ' + size);
+if (size > 2 * 1024 * 1024) throw new Error('Gromi HTML bundle exceeds 2 MiB: ' + size);
 if (process.argv.includes('--check')) {
   if (html !== original) throw new Error('Embedded atlases differ from the PNG files');
 } else {
