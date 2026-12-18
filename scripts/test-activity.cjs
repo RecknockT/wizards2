@@ -122,6 +122,17 @@ async function check(bridgeName) {
       assert.ok(draws > 0);
     }
   }
+  for (const outcome of ['miss', 'block', 'down']) {
+    const last = { k: 'attack', by: 'b', target: 'a', spell: 'freeze',
+      damage: outcome === 'down' ? 24 : 0, hp_after: outcome === 'down' ? 0 : 24,
+      blocked: outcome === 'block', die: 8, hit_chance: 60 };
+    deliver({ ...state, seq: run('state.seq') + 1, last });
+    checkAnimation();
+    assert.equal(run('duelReaction(battleScene, battleScene.impact + 45)[0]'),
+      { miss: 'walk', block: 'shield', down: 'fall' }[outcome]);
+    assert.equal(run('duelReaction(battleScene, battleScene.impact + 1100)[0]'),
+      outcome === 'down' ? 'fall' : 'idle');
+  }
   console.log('Passed activity checks for ' + bridgeName);
 }
 

@@ -8,6 +8,7 @@ These PNG sheets contain the frames used by the board and duel. Keep the transpa
 | spell-projectiles | 52 × 32 | Fireball, Freeze, Arcane Blade, Poison, Shield, Water Surge, Lightning Bolt, Arcane Spear, then the fused projectile variants. The spear occupies the fused Arcane Blade slot in play. |
 | spell-terrain | 144 × 96 | Eight columns per effect. Acid pool, steam, shield, shield seal, ice step, fire, frost, ice, water puddle, charged water, freezing acid, steam screen, reinforced seal. |
 | spell-cinematics | 244 × 84 | Ten columns per effect. Fire, frost, acid splash, explosion, steam. |
+| duel-bursts | 112 × 96 | Twelve columns per row. Fire, frost, arcane slash, poison, water, lightning and shield. Duel-only bursts, sparks and projectile trails. |
 | spell-impact | 112 × 84 | Six columns per effect. For each spell, the rows are charge, hit, miss. Seven normal spell groups are followed by seven fusion groups in the same order. |
 | dice-roll | 64 × 64 | Purple roll frames, settled die, then the gold critical frames. The game draws the actual die result over the sprite. |
 | arena-decor | 64 × 64 | Eight columns per row. Torch, wake, leaf, spark. |

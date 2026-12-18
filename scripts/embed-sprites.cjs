@@ -5,7 +5,7 @@ const root = path.join(__dirname, '..');
 const bundle = path.join(root, 'src', 'index.html');
 const original = fs.readFileSync(bundle, 'utf8');
 const atlases = [
-  'arena-backgrounds', 'arena-decor', 'dice-roll', 'wizard-actions',
+  'arena-backgrounds', 'arena-decor', 'dice-roll', 'wizard-actions', 'duel-bursts',
   'spell-projectiles', 'spell-terrain', 'spell-cinematics', 'spell-impact',
 ];
 
